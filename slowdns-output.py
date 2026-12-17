@@ -31,9 +31,9 @@ FT_NS, FT_KEY = CFG["ft_ns"], CFG["ft_key"]
 # Nameserver DNSTT DeemXray; config lama tanpa dnstt_ns diturunkan
 # dari host (noob.example.com -> dnstt.noob.example.com).
 DNSTT_NS = CFG["dnstt_ns"] or (("dnstt." + HOST) if HOST else "")
-# DNSTT per protokol: tiap inbound Xray satu domain sendiri
-# (dnstt-vmess.<host>, dnstt-trojan.<host>), VLESS tetap DNSTT_NS.
-DNSTT_VMESS_NS = ("dnstt-vmess." + HOST) if HOST else ""
+# DNSTT Trojan domain sendiri (dnstt-trojan.<host>), VLESS tetap
+# DNSTT_NS. DNSTT VMess tidak ditampilkan: parser DeemXray menolak
+# import-nya (terbukti di HP 18 Des 2026, walau aid/security ditambah).
 DNSTT_TROJAN_NS = ("dnstt-trojan." + HOST) if HOST else ""
 
 # Auth = (opener|None, token, cookie|None). Dua jalur:
@@ -151,16 +151,11 @@ def slowdns(u):
                         f"&dns=1.1.1.1%3A53&qtype=CAA&transport=udp&utls=none#{name}-DNSTT"))
             out.append(("DNSTT Nameserver", DNSTT_NS))
             out.append(("DNSTT Type", "CAA"))
-        elif p in ("vmess", "trojan"):
-            ns = DNSTT_VMESS_NS if p == "vmess" else DNSTT_TROJAN_NS
-            # VMess butuh parameter khasnya (aid/security/encryption);
-            # tanpa itu parser DeemXray menolak import link DNSTT VMess,
-            # sedangkan VLESS/Trojan cukup format dasar.
-            extra = "&aid=0&security=auto&encryption=auto" if p == "vmess" else ""
-            out.append((f"DNSTT DeemXray ({'VMess' if p == 'vmess' else 'Trojan'})",
-                        f"dnstt://{uuid}@{HOST}:53?protocol={p}&domain={ns}"
-                        f"&dns=1.1.1.1%3A53&qtype=CAA&transport=udp&utls=none{extra}#{name}-DNSTT-{p}"))
-            out.append(("DNSTT Nameserver", ns))
+        elif p == "trojan":
+            out.append(("DNSTT DeemXray (Trojan)",
+                        f"dnstt://{uuid}@{HOST}:53?protocol=trojan&domain={DNSTT_TROJAN_NS}"
+                        f"&dns=1.1.1.1%3A53&qtype=CAA&transport=udp&utls=none#{name}-DNSTT-trojan"))
+            out.append(("DNSTT Nameserver", DNSTT_TROJAN_NS))
             out.append(("DNSTT Type", "CAA"))
         path = {"vless":"/vless","vmess":"/vmess","trojan":"/trojan"}.get(p)
         if path:
