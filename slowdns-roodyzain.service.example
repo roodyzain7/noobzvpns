@@ -16,6 +16,10 @@ ExecStart=/usr/local/bin/slowdns-roodyzain -udp :53 -mtu 1232 \
   -xray-route /vless=127.0.0.1:10090,/vmess=127.0.0.1:10091,/trojan=127.0.0.1:10092 \
   -dnstt-domain dnstt.panel.example.com \
   -dnstt-forward 127.0.0.1:5353 \
+  -dnstt-domain dnstt-vmess.panel.example.com \
+  -dnstt-forward 127.0.0.1:5354 \
+  -dnstt-domain dnstt-trojan.panel.example.com \
+  -dnstt-forward 127.0.0.1:5355 \
   ns1ft-panel.example.com 127.0.0.1:2222
 Restart=always
 RestartSec=5

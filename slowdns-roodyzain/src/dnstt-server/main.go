@@ -50,6 +50,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -981,13 +982,25 @@ func loadKey(filename, str string) []byte {
 	return k
 }
 
+// stringList collects a repeatable flag value in order, so several
+// -dnstt-domain/-dnstt-forward pairs can forward different DNSTT
+// domains (one per Xray protocol: vless/vmess/trojan) to different
+// loopback inbounds.
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
 func main() {
 	var genKey bool
 	var privkeyFilename, privkeyString, pubkeyFilename, udpAddr string
 	var recordType string
 	var hcDomain, hcPrivkeyFile, hcUpstream string
 	var xrayDomain, xrayPrivkeyFile, xrayRoute, xrayUpstream string
-	var dnsttDomain, dnsttForward string
+	var dnsttDomains, dnsttForwards stringList
 
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), `slowdns-roodyzain — SlowDNS HC + 1FTunnel + DNSTT dalam satu binary
@@ -1018,8 +1031,8 @@ Usage:
 	flag.StringVar(&xrayPrivkeyFile, "xray-privkey-file", "", "1FTunnel Xray private key file (default: main privkey)")
 	flag.StringVar(&xrayRoute, "xray-route", "", "Xray WS routes PATH=HOST:PORT[,PATH=HOST:PORT...]")
 	flag.StringVar(&xrayUpstream, "xray-upstream", "", "1FTunnel Xray fallback TCP upstream (default: main upstream)")
-	flag.StringVar(&dnsttDomain, "dnstt-domain", "", "DNSTT Xray (DeemXray) domain, forwarded raw")
-	flag.StringVar(&dnsttForward, "dnstt-forward", "", "DNSTT Xray UDP target, e.g. 127.0.0.1:5353")
+	flag.Var(&dnsttDomains, "dnstt-domain", "DNSTT Xray (DeemXray) domain, forwarded raw (repeatable, paired with -dnstt-forward)")
+	flag.Var(&dnsttForwards, "dnstt-forward", "DNSTT Xray UDP target, e.g. 127.0.0.1:5353 (repeatable, paired with -dnstt-domain)")
 	flag.StringVar(&captureFile, "capture-file", "", "append raw DNS packets (hex) to file for diagnosis")
 	flag.Parse()
 	log.SetFlags(log.LstdFlags | log.LUTC)
@@ -1095,18 +1108,18 @@ Usage:
 	}
 	add("hc", hcDomain, hcPrivkeyFile, hcUpstream, "hc", nil)
 	add("xray", xrayDomain, xrayPrivkeyFile, xrayUpstream, "1f", routes)
-	if dnsttDomain != "" {
-		if dnsttForward == "" {
-			fmt.Fprintln(os.Stderr, "-dnstt-domain butuh -dnstt-forward")
-			os.Exit(1)
-		}
+	if len(dnsttDomains) != len(dnsttForwards) {
+		fmt.Fprintln(os.Stderr, "-dnstt-domain dan -dnstt-forward harus berpasangan sama banyak")
+		os.Exit(1)
+	}
+	for i, dnsttDomain := range dnsttDomains {
 		d, err := dns.ParseName(dnsttDomain)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "invalid dnstt domain %+q: %v\n", dnsttDomain, err)
 			os.Exit(1)
 		}
-		handlers = append(handlers, &rzHandler{name: "dnstt", domain: d, forward: dnsttForward})
-		log.Printf("dnstt forward %s -> %s", dnsttDomain, dnsttForward)
+		handlers = append(handlers, &rzHandler{name: "dnstt", domain: d, forward: dnsttForwards[i]})
+		log.Printf("dnstt forward %s -> %s", dnsttDomain, dnsttForwards[i])
 	}
 
 	dnsConn, err := net.ListenPacket("udp", udpAddr)
