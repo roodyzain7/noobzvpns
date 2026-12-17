@@ -1,1 +1,1 @@
-{"dns":"203.0.113.10","ft_key":"GANTI_DENGAN_PUBLIC_KEY_1FTUNNEL","ft_ns":"x1ft-panel.example.com","hc_key":"GANTI_DENGAN_PUBLIC_KEY_HC","hc_ns":"slow.panel.example.com","host":"panel.example.com"}
+{"dns":"203.0.113.10","dnstt_ns":"dnstt.panel.example.com","ft_key":"GANTI_DENGAN_PUBLIC_KEY_1FTUNNEL","ft_ns":"x1ft-panel.example.com","hc_key":"GANTI_DENGAN_PUBLIC_KEY_HC","hc_ns":"slow.panel.example.com","host":"panel.example.com"}

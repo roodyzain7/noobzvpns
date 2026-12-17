@@ -13,7 +13,7 @@ UPDATE_LOG = "/var/log/roodyzain-panel-update.log"
 REPO = "roodyzain7/noobzvpns"
 
 def load_config(path=CONFIG_PATH):
-    cfg = {"host": "", "dns": "", "hc_ns": "", "hc_key": "", "ft_ns": "", "ft_key": ""}
+    cfg = {"host": "", "dns": "", "hc_ns": "", "hc_key": "", "ft_ns": "", "ft_key": "", "dnstt_ns": ""}
     try:
         with open(path) as f:
             data = json.load(f)
@@ -28,6 +28,9 @@ CFG = load_config()
 HOST, DNS = CFG["host"], CFG["dns"]
 HC_NS, HC_KEY = CFG["hc_ns"], CFG["hc_key"]
 FT_NS, FT_KEY = CFG["ft_ns"], CFG["ft_key"]
+# Nameserver DNSTT DeemXray; config lama tanpa dnstt_ns diturunkan
+# dari host (noob.example.com -> dnstt.noob.example.com).
+DNSTT_NS = CFG["dnstt_ns"] or (("dnstt." + HOST) if HOST else "")
 
 def api_login(password):
     cj = http.cookiejar.CookieJar()
@@ -61,6 +64,13 @@ def slowdns(u):
             out.append(("SlowDNS HC (VLESS)", f"vless://{uuid}@{HOST}:443?encryption=none&security=none&type=tcp#{name}-HC"))
             out.append(("HC Nameserver", HC_NS)); out.append(("HC Public Key", HC_KEY))
             out.append(("HC Type", "NULL")); out.append(("DNS Server", DNS))
+            # DNSTT DeemXray: protokolnya sendiri di dalam Xray,
+            # tanpa public key; type CAA terbukti connect.
+            out.append(("DNSTT DeemXray (VLESS)",
+                        f"dnstt://{uuid}@{HOST}:53?protocol=vless&domain={DNSTT_NS}"
+                        f"&dns=1.1.1.1%3A53&qtype=CAA&transport=udp&utls=none#{name}-DNSTT"))
+            out.append(("DNSTT Nameserver", DNSTT_NS))
+            out.append(("DNSTT Type", "CAA"))
         path = {"vless":"/vless","vmess":"/vmess","trojan":"/trojan"}.get(p)
         if path:
             if p == "vmess":
@@ -82,7 +92,10 @@ def anti_bengong():
     return [("Catatan Anti-Bengong (SlowDNS/DNSTT)",
              "Pilih mode single/custom (selain MAX)\n"
              "Aktifkan app selection (pilih aplikasi mana saja yang terhubung ke internet)\n"
-             "Mode pesawat jika masih bengong")]
+             "Mode pesawat jika masih bengong"),
+            ("Catatan MTU DeemXray",
+             "Tunnel MTU 1200\n"
+             "Kalau masih bengong/berat, turunkan ke 1000 atau 800")]
 
 def installed_version():
     try:
