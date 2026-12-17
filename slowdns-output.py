@@ -153,9 +153,13 @@ def slowdns(u):
             out.append(("DNSTT Type", "CAA"))
         elif p in ("vmess", "trojan"):
             ns = DNSTT_VMESS_NS if p == "vmess" else DNSTT_TROJAN_NS
+            # VMess butuh parameter khasnya (aid/security/encryption);
+            # tanpa itu parser DeemXray menolak import link DNSTT VMess,
+            # sedangkan VLESS/Trojan cukup format dasar.
+            extra = "&aid=0&security=auto&encryption=auto" if p == "vmess" else ""
             out.append((f"DNSTT DeemXray ({'VMess' if p == 'vmess' else 'Trojan'})",
                         f"dnstt://{uuid}@{HOST}:53?protocol={p}&domain={ns}"
-                        f"&dns=1.1.1.1%3A53&qtype=CAA&transport=udp&utls=none#{name}-DNSTT-{p}"))
+                        f"&dns=1.1.1.1%3A53&qtype=CAA&transport=udp&utls=none{extra}#{name}-DNSTT-{p}"))
             out.append(("DNSTT Nameserver", ns))
             out.append(("DNSTT Type", "CAA"))
         path = {"vless":"/vless","vmess":"/vmess","trojan":"/trojan"}.get(p)
