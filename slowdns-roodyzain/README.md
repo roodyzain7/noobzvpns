@@ -69,8 +69,15 @@ Binary kita sekarang mencoba KK dulu, lalu NK untuk client standar
 1F gagal NK, lolos KK payload kosong; replay capture ke binary baru
 di loopback VPS noob: sesi mulai tanpa authentication failed.
 Live di VPS noob, SHA-256 binary terpasang
-1a89b7720212c5dab358d8eeb5d20546157d34e1b00bf473d886d7cf1cc2ad49
-(tuning buffer UDP 1 MB + antrean handler 2048, 17 Des 2026).
+389d106ec61bad3c940753f5cb7c17582d31d15923fb4aca8385924dbe87bfa3
+(tuning buffer UDP 1 MB + antrean handler 2048, lalu cache/coalesce
+query duplikat juga di jalur forward DNSTT DeemXray — salinan query
+dari resolver dijawab respons yang sama, tidak diteruskan berulang
+ke Xray, supaya query tidak membanjiri resolver operator dan data
+asli tidak tenggelam ("bengong"); 17 Des 2026). Catatan
+anti-bengong untuk aplikasi HP (mode single/custom selain MAX, app
+selection, mode pesawat) ditampilkan di output akun halaman
+pendamping.
 Terbukti connect dari HP: 1FTunnel Type 1F dan DeemXray DNSTT
 (type DNS DeemXray sendiri, termasuk CAA). Type 1F/HC adalah
 ciri khas aplikasi 1FTunnel/HC, bukan pilihan di DeemXray.

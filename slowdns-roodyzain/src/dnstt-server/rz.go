@@ -256,6 +256,17 @@ func dupCheck(real net.PacketConn, mu *sync.Mutex, key string, addr net.Addr) bo
 	}
 	if !ok {
 		dupCache.m[key] = &dupEntry{expiry: now.Add(30 * time.Second)}
+		// If no response ever completes this entry (e.g. the Xray
+		// DNSTT upstream drops the query), forget it after a while
+		// so a later retry is forwarded/handled again instead of
+		// being swallowed as a duplicate forever.
+		time.AfterFunc(10*time.Second, func() {
+			dupCache.Lock()
+			if cur, ok := dupCache.m[key]; ok && !cur.done {
+				delete(dupCache.m, key)
+			}
+			dupCache.Unlock()
+		})
 		return false
 	}
 	if e.done {
@@ -267,7 +278,12 @@ func dupCheck(real net.PacketConn, mu *sync.Mutex, key string, addr net.Addr) bo
 		}()
 		return true
 	}
-	e.waiters = append(e.waiters, addr)
+	// Coalesce: duplicate copies arriving while the first query is
+	// still in flight wait for the same response instead of each
+	// consuming a fresh downstream packet / upstream query.
+	if len(e.waiters) < 64 {
+		e.waiters = append(e.waiters, addr)
+	}
 	return true
 }
 
@@ -351,11 +367,17 @@ func demuxLoop(real net.PacketConn, handlers []*rzHandler, mu *sync.Mutex) error
 			continue
 		}
 		capture("in", addr, buf)
-		if best.forward != "" {
-			forwardUDP(real, mu, best.forward, buf, addr)
+		// Duplicate cache/coalescing applies to every handler,
+		// including the raw DNSTT Xray (DeemXray) forwarder:
+		// resolver copies of the same query are answered with the
+		// identical response instead of being forwarded to Xray
+		// again and again, which floods the operator resolver and
+		// drowns the real data ("bengong").
+		if dupCheck(real, mu, dupKey(&query), addr) {
 			continue
 		}
-		if dupCheck(real, mu, dupKey(&query), addr) {
+		if best.forward != "" {
+			forwardUDP(real, mu, best.forward, buf, addr)
 			continue
 		}
 		select {
@@ -412,6 +434,9 @@ func forwardUDP(real net.PacketConn, mu *sync.Mutex, target string, buf []byte, 
 				mu.Lock()
 				real.WriteTo(resp[:n], addr)
 				mu.Unlock()
+				// Complete the duplicate-cache entry so coalesced
+				// copies of this query get the identical response.
+				dupComplete(real, mu, resp[:n])
 			}
 		}(conn, addr, key)
 	}

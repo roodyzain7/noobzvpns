@@ -74,6 +74,16 @@ def slowdns(u):
             out.append(("1FTunnel Type", "1F")); out.append(("DNS Server", DNS))
     return out
 
+def anti_bengong():
+    # Query SlowDNS yang membanjiri resolver operator banyak dibuang/
+    # ditahan, data asli tenggelam: tunnel terlihat hidup, traffic
+    # jalan, tapi internet bengong. Ini setting aplikasi di HP,
+    # tidak bisa dipasang dari server — jadi dicatat di output akun.
+    return [("Catatan Anti-Bengong (SlowDNS/DNSTT)",
+             "Pilih mode single/custom (selain MAX)\n"
+             "Aktifkan app selection (pilih aplikasi mana saja yang terhubung ke internet)\n"
+             "Mode pesawat jika masih bengong")]
+
 def installed_version():
     try:
         return open(VERSION_FILE).read().strip() or "-"
@@ -151,7 +161,7 @@ class H(BaseHTTPRequestHandler):
             users = api_get(op, tok, "/services/xray/users")["users"]
             usr = next((x for x in users if x["username"] == name), None)
             if not usr: return self.send_json({"error":"not found"}, 404)
-            return self.send_json({"sections": links(usr) + slowdns(usr)})
+            return self.send_json({"sections": links(usr) + slowdns(usr) + anti_bengong()})
         if u.path == "/slowdns/api/update/status":
             return self.send_json({"installed": installed_version(),
                                    "latest": latest_version(),
