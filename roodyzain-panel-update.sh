@@ -58,6 +58,46 @@ if ! sync_master slowdns-output.py /usr/local/bin/slowdns-output.py "python3 -m 
   systemctl try-restart slowdns-output.service 2>/dev/null || true
 fi
 sync_master roodyzain-panel-update.sh /usr/local/bin/roodyzain-panel-update.sh "bash -n"
+
+# --- binary SlowDNS gabungan ROODYZAIN dari master ---
+# Dikemas gzip+base64 terpotong di slowdns-roodyzain/; hanya diganti bila
+# SHA-256 di repo beda dari binary terpasang, dan rakitan lolos verifikasi.
+# Service slowdns-roodyzain di-restart hanya bila memang ada; gagal restart
+# mengembalikan binary lama.
+sync_slowdns_binary() {
+  local dst=/usr/local/bin/slowdns-roodyzain want have ok=1 p
+  curl -fsSL --max-time 60 -o "$TMP/slowdns.sha256" "$RAW/slowdns-roodyzain/slowdns-roodyzain.sha256" 2>/dev/null \
+    || { log "slowdns-roodyzain: tidak ada di master, lewati"; return 0; }
+  want="$(awk '{print $1}' "$TMP/slowdns.sha256")"
+  have="$(sha256sum "$dst" 2>/dev/null | awk '{print $1}')"
+  [ -n "$want" ] || { log "slowdns-roodyzain: SHA repo kosong, lewati"; return 0; }
+  [ "$want" = "$have" ] && return 0
+  : > "$TMP/slowdns.gz.b64"
+  for p in 1 2 3 4; do
+    curl -fsSL --max-time 120 -o "$TMP/slowdns.part$p" "$RAW/slowdns-roodyzain/slowdns-roodyzain.gz.b64.part$p" 2>/dev/null || ok=0
+    cat "$TMP/slowdns.part$p" >> "$TMP/slowdns.gz.b64" 2>/dev/null || ok=0
+  done
+  if [ "$ok" != 1 ] || ! base64 -d "$TMP/slowdns.gz.b64" 2>/dev/null | gzip -dc > "$TMP/slowdns-roodyzain" 2>/dev/null; then
+    log "slowdns-roodyzain: download/rakit gagal, lewati"; return 0
+  fi
+  echo "$want  $TMP/slowdns-roodyzain" | sha256sum -c - >/dev/null 2>&1 \
+    || { log "slowdns-roodyzain: SHA-256 tidak cocok, batal"; return 0; }
+  [ -f "$dst" ] && cp -a "$dst" "$dst.bak-update"
+  install -m 755 "$TMP/slowdns-roodyzain" "$dst.new" && mv "$dst.new" "$dst" \
+    || { log "slowdns-roodyzain: pasang gagal"; return 0; }
+  log "slowdns-roodyzain diperbarui dari master ($want)"
+  if [ -f /etc/systemd/system/slowdns-roodyzain.service ]; then
+    if systemctl restart slowdns-roodyzain.service 2>/dev/null \
+       && systemctl is-active --quiet slowdns-roodyzain.service; then
+      log "slowdns-roodyzain.service restart OK"
+    else
+      log "slowdns-roodyzain.service gagal bangun, rollback binary lama"
+      [ -f "$dst.bak-update" ] && install -m 755 "$dst.bak-update" "$dst.new" && mv "$dst.new" "$dst"
+      systemctl restart slowdns-roodyzain.service 2>/dev/null || true
+    fi
+  fi
+}
+sync_slowdns_binary
 # unit systemd ikut disinkron supaya timer/service tidak tertinggal versi lama
 unit_changed=0
 sync_master roodyzain-panel-update.service /etc/systemd/system/roodyzain-panel-update.service "true" || unit_changed=1

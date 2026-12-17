@@ -1,0 +1,25 @@
+[Unit]
+Description=ROODYZAIN SlowDNS gabungan HC + 1FTunnel + DNSTT DeemXray
+After=network.target
+
+[Service]
+Type=simple
+# Ganti domain + path kunci sesuai VPS ini (lihat slowdns-roodyzain/README.md).
+# Kunci dibuat dengan: slowdns-roodyzain -gen-key (cek -h untuk flag persisnya)
+ExecStart=/usr/local/bin/slowdns-roodyzain -udp :53 -mtu 1232 \
+  -privkey-file /etc/slowdns/ns1ft.key \
+  -hc-domain slow.panel.example.com \
+  -hc-privkey-file /etc/slowdns/hc.key \
+  -hc-upstream 127.0.0.1:2222 \
+  -xray-domain x1ft-panel.example.com \
+  -xray-privkey-file /etc/slowdns/x1ft.key \
+  -xray-route /vless=127.0.0.1:10090,/vmess=127.0.0.1:10091,/trojan=127.0.0.1:10092 \
+  -dnstt-domain dnstt.panel.example.com \
+  -dnstt-forward 127.0.0.1:5353 \
+  ns1ft-panel.example.com 127.0.0.1:2222
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

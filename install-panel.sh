@@ -57,6 +57,28 @@ if fetch roodyzain-panel-update.sh /tmp/roodyzain-panel-update.sh && bash -n /tm
   fetch roodyzain-panel-update.timer /etc/systemd/system/roodyzain-panel-update.timer || true
 fi
 fetch install-panel.sh /usr/local/bin/install-panel.sh && chmod 755 /usr/local/bin/install-panel.sh || true
+# Binary SlowDNS gabungan ROODYZAIN (HC + 1FTunnel + DNSTT DeemXray, UDP 53).
+# Di repo dikemas gzip+base64 terpotong; rakit + verifikasi SHA-256 dulu.
+# Dilewati tanpa gagal bila belum ada di master. Service TIDAK diaktifkan
+# otomatis: domain nameserver + kunci per VPS harus diisi dulu
+# (contoh unit: slowdns-roodyzain.service.example).
+if fetch slowdns-roodyzain/slowdns-roodyzain.sha256 /tmp/slowdns-roodyzain.sha256; then
+  ok=1
+  : > /tmp/slowdns-roodyzain.gz.b64
+  for p in 1 2 3 4; do
+    fetch "slowdns-roodyzain/slowdns-roodyzain.gz.b64.part$p" "/tmp/slowdns-part$p" || ok=0
+    cat "/tmp/slowdns-part$p" >> /tmp/slowdns-roodyzain.gz.b64 2>/dev/null || ok=0
+  done
+  if [ "$ok" = 1 ] && base64 -d /tmp/slowdns-roodyzain.gz.b64 2>/dev/null | gzip -dc > /tmp/slowdns-roodyzain 2>/dev/null \
+     && echo "$(awk '{print $1}' /tmp/slowdns-roodyzain.sha256)  /tmp/slowdns-roodyzain" | sha256sum -c - >/dev/null 2>&1; then
+    install -m 755 /tmp/slowdns-roodyzain /usr/local/bin/slowdns-roodyzain
+    fetch slowdns-roodyzain.service.example /etc/noobzvpns/slowdns-roodyzain.service.example || true
+    echo "Binary SlowDNS ROODYZAIN terpasang: /usr/local/bin/slowdns-roodyzain"
+  else
+    echo "Binary SlowDNS ROODYZAIN: rakit/verifikasi gagal, dilewati"
+  fi
+  rm -f /tmp/slowdns-roodyzain.gz.b64 /tmp/slowdns-roodyzain /tmp/slowdns-roodyzain.sha256 /tmp/slowdns-part1 /tmp/slowdns-part2 /tmp/slowdns-part3 /tmp/slowdns-part4
+fi
 rm -f /tmp/slowdns-output.py /tmp/roodyzain-panel-update.sh
 systemctl daemon-reload
 systemctl enable noobzvpns-api >/dev/null 2>&1 || true
@@ -72,4 +94,7 @@ echo "Password: $PASS"
 echo "Login lalu Start Installation untuk pasang HAProxy+Nginx+Xray+NoobzVPN."
 echo "Halaman SlowDNS: isi /etc/noobzvpns/slowdns-output.json (contoh: slowdns-output.example.json),"
 echo "lalu routing nginx /slowdns/ ke 127.0.0.1:3001 sesudah Start Installation (belum otomatis)."
+echo "SlowDNS gabungan: binary di /usr/local/bin/slowdns-roodyzain; isi domain+kunci"
+echo "di /etc/noobzvpns/slowdns-roodyzain.service.example lalu pasang sebagai service"
+echo "slowdns-roodyzain (delegasi NS slow/x1ft/dnstt ke VPS ini dulu)."
 echo "Update otomatis: timer roodyzain-panel-update cek release repo tiap 6 jam."

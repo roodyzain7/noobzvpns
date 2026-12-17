@@ -8,6 +8,16 @@ curl -fsSL https://raw.githubusercontent.com/roodyzain7/noobzvpns/master/install
 
 Sesudah selesai, buka `http://IP-VPS:3000/panel/` dengan password yang ditampilkan, lalu tekan **Start Installation** untuk memasang HAProxy + Nginx + Xray + NoobzVPN. Kalau link port 3000 tidak bisa dibuka, buka dulu port **3000** di firewall/security group provider VPS.
 
+Installer sekalian memasang binary **SlowDNS ROODYZAIN** gabungan
+(HC + 1FTunnel + DNSTT DeemXray dalam satu binary UDP 53) ke
+`/usr/local/bin/slowdns-roodyzain`, dan update otomatis 6 jam ikut
+memperbaruinya dari repo ini. Source-nya di `slowdns-roodyzain/`
+(fork dnstt CC0), binary dikemas gzip+base64 terpotong dengan
+SHA-256. Service-nya belum aktif otomatis: delegasikan NS
+`slow.`/`x1ft-`/`dnstt.` ke VPS, buat kunci tiap jalur, lalu isi
+contoh unit `slowdns-roodyzain.service.example`. Detail:
+[slowdns-roodyzain/README.md](slowdns-roodyzain/README.md).
+
 ---
 
 # NoobzVpn-Server
