@@ -44,6 +44,48 @@ def api_get(op, tok, path):
     req = urllib.request.Request(PANEL + path, headers={"Authorization": "Bearer " + tok})
     return json.load(op.open(req, timeout=10))
 
+def api_post(op, tok, path, payload):
+    req = urllib.request.Request(PANEL + path, data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + tok},
+        method="POST")
+    return json.load(op.open(req, timeout=15))
+
+def slowdns_status():
+    # Status SlowDNS: service jalan, query/koneksi terakhir, akun online
+    # (akun dengan traffic di access log Xray 15 menit terakhir).
+    services = {}
+    for svc in ("slowdns-roodyzain", "xray", "noobzvpns-api", "slowdns-output"):
+        try:
+            services[svc] = subprocess.run(
+                ["systemctl", "is-active", svc], capture_output=True,
+                text=True, timeout=5).stdout.strip() or "unknown"
+        except Exception:
+            services[svc] = "unknown"
+    last, online = "-", []
+    try:
+        lines = subprocess.run(["tail", "-n", "5000", "/var/log/xray/access.log"],
+                               capture_output=True, text=True, timeout=5).stdout.splitlines()
+        import datetime, re
+        rows = []
+        for ln in lines:
+            if "api -> api" in ln or " accepted " not in ln:
+                continue
+            m = re.match(r"(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})", ln)
+            e = re.search(r"email: ([^@\s]+)", ln)
+            ib = re.search(r"\[([^\]]+)\]", ln)
+            if m:
+                rows.append((datetime.datetime.strptime(m.group(1), "%Y/%m/%d %H:%M:%S"),
+                             e.group(1) if e else "-",
+                             ib.group(1) if ib else "-"))
+        if rows:
+            newest = rows[-1][0]
+            last = f"{newest:%Y-%m-%d %H:%M:%S} — {rows[-1][1]} [{rows[-1][2]}]"
+            online = sorted({r[1] for r in rows
+                             if (newest - r[0]).total_seconds() <= 900 and r[1] != "-"})
+    except Exception:
+        pass
+    return {"services": services, "last_query": last, "online": online}
+
 def links(u):
     name, uuid, out = u["username"], u["uuid"], []
     for p in u.get("protocols", []):
@@ -141,10 +183,25 @@ async function updateCard(){try{const d=await (await fetch('/slowdns/api/update/
  +'<button onclick=doUpdate()>Update sekarang</button><div class=val id=ulog>'+esc(d.log)+'</div></div>'}catch(e){return ''}}
 async function doUpdate(){const r=await fetch('/slowdns/api/update/run',{method:'POST'});
  alert(r.ok?'Update dimulai, log tampil di bawah.':'Gagal memulai update');setTimeout(list,3000)}
+async function statusCard(){try{const d=await (await fetch('/slowdns/api/status')).json();
+ const svc=Object.entries(d.services).map(([k,v])=>esc(k)+': '+(v==='active'?'jalan':'<b>'+esc(v)+'</b>')).join('<br>');
+ return '<div class=card><b>◇ Status SlowDNS</b><div class=lbl>'+svc+'</div>'
+ +'<div class=lbl>Query terakhir: '+esc(d.last_query)+'</div>'
+ +'<div class=lbl>Akun online (15 menit terakhir): '+(d.online.length?esc(d.online.join(', ')):'tidak ada')+'</div>'
+ +'<button onclick=list()>Refresh status</button></div>'}catch(e){return ''}}
+function trialCard(){return '<div class=card><b>◇ Akun Trial</b><div class=lbl>Buat akun trial 1 hari (VLESS+VMess+Trojan), output langsung tampil.</div>'
+ +'<button onclick=makeTrial()>Buat trial 1 hari</button></div>'}
+async function makeTrial(){const r=await fetch('/slowdns/api/trial',{method:'POST'});
+ const d=await r.json().catch(()=>({}));
+ if(!r.ok){alert(d.error||'Gagal membuat trial');return}
+ renderSections(d.username,d.sections)}
+function renderSections(n,sections){app.innerHTML='<button onclick=list()>Kembali</button>'
+ +'<div class=card><b>'+esc(n)+'</b></div>'
+ +sections.map(s=>'<div class=card><b>◇ '+esc(s[0])+'</b><div class=val>'+esc(s[1])+'</div>'+copyBtn(s[1])+'</div>').join('')}
 async function list(){const d=await (await fetch('/slowdns/api/users')).json();
- app.innerHTML=(await updateCard())+(d.users.map(u=>'<div class=card><b>'+esc(u.username)+'</b> — '+esc(u.protocols.join(', '))+'<br>Expired: '+esc(u.expiredText||'-')+'<button onclick="show(\\''+esc(u.username)+'\\')">Lihat output</button></div>').join('')||'Tidak ada akun')}
+ app.innerHTML=(await statusCard())+trialCard()+(await updateCard())+(d.users.map(u=>'<div class=card><b>'+esc(u.username)+'</b> — '+esc(u.protocols.join(', '))+'<br>Expired: '+esc(u.expiredText||'-')+'<button onclick="show(\\''+esc(u.username)+'\\')">Lihat output</button></div>').join('')||'Tidak ada akun')}
 async function show(n){const d=await (await fetch('/slowdns/api/output?user='+encodeURIComponent(n))).json();
- app.innerHTML='<button onclick=list()>Kembali</button>'+d.sections.map(s=>'<div class=card><b>◇ '+esc(s[0])+'</b><div class=val>'+esc(s[1])+'</div>'+copyBtn(s[1])+'</div>').join('')}
+ renderSections(n,d.sections)}
 list().catch(loginForm);
 </script></html>"""
 
@@ -175,6 +232,8 @@ class H(BaseHTTPRequestHandler):
             usr = next((x for x in users if x["username"] == name), None)
             if not usr: return self.send_json({"error":"not found"}, 404)
             return self.send_json({"sections": links(usr) + slowdns(usr) + anti_bengong()})
+        if u.path == "/slowdns/api/status":
+            return self.send_json(slowdns_status())
         if u.path == "/slowdns/api/update/status":
             return self.send_json({"installed": installed_version(),
                                    "latest": latest_version(),
@@ -182,6 +241,29 @@ class H(BaseHTTPRequestHandler):
         self.send_json({"error":"not found"}, 404)
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
+        if path == "/slowdns/api/trial":
+            s = self.session()
+            if not s: return self.send_json({"error":"login"}, 401)
+            op, tok = s
+            import secrets
+            for _ in range(5):
+                name = "trial" + secrets.token_hex(2)
+                try:
+                    d = api_post(op, tok, "/services/xray/users",
+                                 {"username": name,
+                                  "protocols": ["vless", "vmess", "trojan"],
+                                  "expired": "1", "devicesLimit": "3",
+                                  "bandwidth": "10G"})
+                except Exception as e:
+                    return self.send_json({"error": f"gagal membuat trial: {e}"}, 500)
+                if d.get("success"):
+                    users = api_get(op, tok, "/services/xray/users")["users"]
+                    usr = next((x for x in users if x["username"] == name), None)
+                    if usr:
+                        return self.send_json({"username": name,
+                            "sections": links(usr) + slowdns(usr) + anti_bengong()})
+                    return self.send_json({"error": "trial dibuat tapi tidak ditemukan"}, 500)
+            return self.send_json({"error": "gagal membuat trial (nama bentrok)"}, 500)
         if path == "/slowdns/api/update/run":
             if not self.session(): return self.send_json({"error":"login"}, 401)
             try:
