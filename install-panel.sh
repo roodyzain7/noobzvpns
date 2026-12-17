@@ -41,9 +41,28 @@ LimitNOFILE=65535
 [Install]
 WantedBy=multi-user.target
 EOF
+[ -f /etc/noobzvpns/panel-version ] || echo "v1.0.0-panel" > /etc/noobzvpns/panel-version
+# Halaman pendamping SlowDNS + update otomatis (file dari master repo;
+# dilewati tanpa gagal bila belum ada di master)
+RAW="https://raw.githubusercontent.com/roodyzain7/noobzvpns/master"
+fetch() { curl -fsSL --max-time 60 -o "$2" "$RAW/$1" 2>/dev/null; }
+if fetch slowdns-output.py /tmp/slowdns-output.py && python3 -m py_compile /tmp/slowdns-output.py 2>/dev/null; then
+  install -m 755 /tmp/slowdns-output.py /usr/local/bin/slowdns-output.py
+  fetch slowdns-output.example.json /etc/noobzvpns/slowdns-output.example.json || true
+  fetch slowdns-output.service /etc/systemd/system/slowdns-output.service || true
+fi
+if fetch roodyzain-panel-update.sh /tmp/roodyzain-panel-update.sh && bash -n /tmp/roodyzain-panel-update.sh; then
+  install -m 755 /tmp/roodyzain-panel-update.sh /usr/local/bin/roodyzain-panel-update.sh
+  fetch roodyzain-panel-update.service /etc/systemd/system/roodyzain-panel-update.service || true
+  fetch roodyzain-panel-update.timer /etc/systemd/system/roodyzain-panel-update.timer || true
+fi
+fetch install-panel.sh /usr/local/bin/install-panel.sh && chmod 755 /usr/local/bin/install-panel.sh || true
+rm -f /tmp/slowdns-output.py /tmp/roodyzain-panel-update.sh
 systemctl daemon-reload
 systemctl enable noobzvpns-api >/dev/null 2>&1 || true
 systemctl restart noobzvpns-api
+[ -f /etc/systemd/system/slowdns-output.service ] && systemctl enable --now slowdns-output.service >/dev/null 2>&1 || true
+[ -f /etc/systemd/system/roodyzain-panel-update.timer ] && systemctl enable --now roodyzain-panel-update.timer >/dev/null 2>&1 || true
 sleep 2
 IP="$(curl -fsSL --max-time 10 https://api.ipify.org || hostname -I | awk '{print $1}')"
 echo ""
@@ -51,3 +70,6 @@ echo "Panel ROODYZAIN terpasang."
 echo "Buka : http://$IP:3000/panel/"
 echo "Password: $PASS"
 echo "Login lalu Start Installation untuk pasang HAProxy+Nginx+Xray+NoobzVPN."
+echo "Halaman SlowDNS: isi /etc/noobzvpns/slowdns-output.json (contoh: slowdns-output.example.json),"
+echo "lalu routing nginx /slowdns/ ke 127.0.0.1:3001 sesudah Start Installation (belum otomatis)."
+echo "Update otomatis: timer roodyzain-panel-update cek release repo tiap 6 jam."

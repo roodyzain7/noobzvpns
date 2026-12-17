@@ -1,3 +1,15 @@
+# ROODYZAIN Panel NoobzVPN
+
+Install panel satu perintah di VPS fresh (root, x86_64):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/roodyzain7/noobzvpns/master/install-panel.sh -o /tmp/install-panel.sh && bash /tmp/install-panel.sh
+```
+
+Sesudah selesai, buka `http://IP-VPS:3000/panel/` dengan password yang ditampilkan, lalu tekan **Start Installation** untuk memasang HAProxy + Nginx + Xray + NoobzVPN. Kalau link port 3000 tidak bisa dibuka, buka dulu port **3000** di firewall/security group provider VPS.
+
+---
+
 # NoobzVpn-Server
 
 ### What is NoobzVpn ?

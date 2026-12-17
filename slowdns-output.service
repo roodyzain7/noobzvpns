@@ -1,0 +1,12 @@
+[Unit]
+Description=ROODYZAIN SlowDNS output page
+After=network.target noobzvpns-api.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/slowdns-output.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
