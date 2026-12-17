@@ -411,10 +411,11 @@ func forwardUDP(real net.PacketConn, mu *sync.Mutex, target string, buf []byte, 
 			fwdSessions.Unlock()
 			return
 		}
-		// ROODYZAIN: 1 MB buffers so DNSTT responses from Xray are not
-		// dropped in bursts, without bufferbloat (see main.go).
-		conn.SetReadBuffer(1 << 20)
-		conn.SetWriteBuffer(1 << 20)
+		// ROODYZAIN: 4 MB kernel buffers (set 2 MB, Linux doubles it;
+		// see main.go) so DNSTT responses from Xray are not dropped
+		// in bursts, matching the 233 dnstt socket.
+		conn.SetReadBuffer(2 << 20)
+		conn.SetWriteBuffer(2 << 20)
 		fwdSessions.m[key] = conn
 		go func(conn *net.UDPConn, addr net.Addr, key string) {
 			resp := make([]byte, 65535)

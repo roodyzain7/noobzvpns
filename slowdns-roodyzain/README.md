@@ -69,8 +69,8 @@ Binary kita sekarang mencoba KK dulu, lalu NK untuk client standar
 1F gagal NK, lolos KK payload kosong; replay capture ke binary baru
 di loopback VPS noob: sesi mulai tanpa authentication failed.
 Live di VPS noob, SHA-256 binary terpasang
-389d106ec61bad3c940753f5cb7c17582d31d15923fb4aca8385924dbe87bfa3
-(tuning buffer UDP 1 MB + antrean handler 2048, lalu cache/coalesce
+c8c3ddb9f0587b754c18b3ce768abe4539c1562e9077d55ac17bd3c12c5712c1
+(buffer soket UDP 4 MB seperti dnstt 233 — ss rb/tb4194304, nilai set 2 MB karena kernel Linux menggandakan SO_RCVBUF/SO_SNDBUF — + antrean handler 2048, lalu cache/coalesce
 query duplikat juga di jalur forward DNSTT DeemXray — salinan query
 dari resolver dijawab respons yang sama, tidak diteruskan berulang
 ke Xray, supaya query tidak membanjiri resolver operator dan data

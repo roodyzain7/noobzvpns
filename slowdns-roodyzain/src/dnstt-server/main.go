@@ -1117,13 +1117,16 @@ Usage:
 	defer dnsConn.Close()
 	// ROODYZAIN: default UDP receive buffer (256 KB) drops bursts of
 	// resolver duplicate queries (13k RcvbufErrors seen live), making
-	// DNSTT feel heavy. 1 MB absorbs bursts without the bufferbloat
-	// of the old 25 MB tuning (see tuneslowdns: max 4 MB/default 256 KB).
+	// DNSTT feel heavy. Match the 233 dnstt socket: 4 MB as reported
+	// by ss (rb4194304). Linux doubles SO_RCVBUF/SO_SNDBUF, so set
+	// 2 MB here to land on a 4 MB kernel buffer (setting 4 MB would
+	// report 8 MB). rmem_max/wmem_max must be at least 2 MB; the
+	// tuneslowdns tuning sets max 4 MB/default 256 KB.
 	if uc, ok := dnsConn.(*net.UDPConn); ok {
-		if err := uc.SetReadBuffer(1 << 20); err != nil {
+		if err := uc.SetReadBuffer(2 << 20); err != nil {
 			log.Printf("SetReadBuffer: %v", err)
 		}
-		if err := uc.SetWriteBuffer(1 << 20); err != nil {
+		if err := uc.SetWriteBuffer(2 << 20); err != nil {
 			log.Printf("SetWriteBuffer: %v", err)
 		}
 	}
