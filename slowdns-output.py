@@ -36,23 +36,57 @@ DNSTT_NS = CFG["dnstt_ns"] or (("dnstt." + HOST) if HOST else "")
 DNSTT_VMESS_NS = ("dnstt-vmess." + HOST) if HOST else ""
 DNSTT_TROJAN_NS = ("dnstt-trojan." + HOST) if HOST else ""
 
+# Auth = (opener|None, token, cookie|None). Dua jalur:
+# 1) login password di /slowdns/ -> opener+token (cookie di opener).
+# 2) sesi panel yang sudah login -> token dari localStorage panel
+#    (header Authorization) + cookie sid panel (path=/, otomatis
+#    terkirim browser). Panel API mewajibkan token DAN cookie.
 def api_login(password):
     cj = http.cookiejar.CookieJar()
     op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
     req = urllib.request.Request(PANEL + "/login", data=json.dumps({"password": password}).encode(),
                                  headers={"Content-Type": "application/json"})
     d = json.load(op.open(req, timeout=10))
-    return op, d["accessToken"]
+    return (op, d["accessToken"], None)
 
-def api_get(op, tok, path):
-    req = urllib.request.Request(PANEL + path, headers={"Authorization": "Bearer " + tok})
-    return json.load(op.open(req, timeout=10))
+def _open(auth, req):
+    op = auth[0]
+    return (op.open if op else urllib.request.urlopen)(req, timeout=15)
 
-def api_post(op, tok, path, payload):
+def _headers(auth, extra=None):
+    h = {"Authorization": "Bearer " + auth[1]}
+    if auth[2]:
+        h["Cookie"] = auth[2]
+    if extra:
+        h.update(extra)
+    return h
+
+def api_get(auth, path):
+    req = urllib.request.Request(PANEL + path, headers=_headers(auth))
+    return json.load(_open(auth, req))
+
+def api_post(auth, path, payload):
     req = urllib.request.Request(PANEL + path, data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + tok},
+        headers=_headers(auth, {"Content-Type": "application/json"}),
         method="POST")
-    return json.load(op.open(req, timeout=15))
+    return json.load(_open(auth, req))
+
+_AUTH_OK = {}
+def auth_valid(auth):
+    # Jalur password sudah terverifikasi saat login. Jalur sesi panel
+    # diverifikasi ke panel (cache 60 detik per token).
+    if auth[0] is not None:
+        return True
+    import hashlib, time
+    key = hashlib.sha256(auth[1].encode()).hexdigest()
+    if _AUTH_OK.get(key, 0) > time.time():
+        return True
+    try:
+        api_get(auth, "/services/xray/users")
+    except Exception:
+        return False
+    _AUTH_OK[key] = time.time() + 60
+    return True
 
 def slowdns_status():
     # Status SlowDNS: service jalan, query/koneksi terakhir, akun online
@@ -187,14 +221,15 @@ const app=document.getElementById('app');
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 function copyBtn(v){return '<button onclick="navigator.clipboard.writeText(this.dataset.v);this.textContent=\\'Tersalin\\'" data-v="'+esc(v)+'">Salin</button>'}
 function loginForm(){app.innerHTML='<div class=card><div class=lbl>Password panel</div><input id=p type=password><button onclick=login()>Masuk</button></div>'}
+function authH(){const t=localStorage.getItem('accessToken');return t?{'Authorization':'Bearer '+t}:{}}
 async function login(){const r=await fetch('/slowdns/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('p').value})});
  if(!r.ok){alert('Password salah');return} list()}
-async function updateCard(){try{const d=await (await fetch('/slowdns/api/update/status')).json();
+async function updateCard(){try{const d=await (await fetch('/slowdns/api/update/status',{headers:authH()})).json();
  return '<div class=card><b>◇ Update Script</b><div class=lbl>Terpasang: '+esc(d.installed)+' — Terbaru: '+esc(d.latest)+'</div>'
  +'<button onclick=doUpdate()>Update sekarang</button><div class=val id=ulog>'+esc(d.log)+'</div></div>'}catch(e){return ''}}
-async function doUpdate(){const r=await fetch('/slowdns/api/update/run',{method:'POST'});
+async function doUpdate(){const r=await fetch('/slowdns/api/update/run',{method:'POST',headers:authH()});
  alert(r.ok?'Update dimulai, log tampil di bawah.':'Gagal memulai update');setTimeout(list,3000)}
-async function statusCard(){try{const d=await (await fetch('/slowdns/api/status')).json();
+async function statusCard(){try{const d=await (await fetch('/slowdns/api/status',{headers:authH()})).json();
  const svc=Object.entries(d.services).map(([k,v])=>esc(k)+': '+(v==='active'?'jalan':'<b>'+esc(v)+'</b>')).join('<br>');
  return '<div class=card><b>◇ Status SlowDNS</b><div class=lbl>'+svc+'</div>'
  +'<div class=lbl>Query terakhir: '+esc(d.last_query)+'</div>'
@@ -202,19 +237,21 @@ async function statusCard(){try{const d=await (await fetch('/slowdns/api/status'
  +'<button onclick=list()>Refresh status</button></div>'}catch(e){return ''}}
 function trialCard(){return '<div class=card><b>◇ Akun Trial</b><div class=lbl>Buat akun trial 1 hari (VLESS+VMess+Trojan), output langsung tampil.</div>'
  +'<button onclick=makeTrial()>Buat trial 1 hari</button></div>'}
-async function makeTrial(){const r=await fetch('/slowdns/api/trial',{method:'POST'});
+async function makeTrial(){const r=await fetch('/slowdns/api/trial',{method:'POST',headers:authH()});
  const d=await r.json().catch(()=>({}));
  if(!r.ok){alert(d.error||'Gagal membuat trial');return}
  renderSections(d.username,d.sections)}
 function renderSections(n,sections){app.innerHTML='<button onclick=list()>Kembali</button>'
  +'<div class=card><b>'+esc(n)+'</b></div>'
  +sections.map(s=>'<div class=card><b>◇ '+esc(s[0])+'</b><div class=val>'+esc(s[1])+'</div>'+copyBtn(s[1])+'</div>').join('')}
-async function list(){const d=await (await fetch('/slowdns/api/users')).json();
+async function list(){const d=await (await fetch('/slowdns/api/users',{headers:authH()})).json();
  app.innerHTML=(await statusCard())+trialCard()+(await updateCard())+(d.users.map(u=>'<div class=card><b>'+esc(u.username)+'</b> — '+esc(u.protocols.join(', '))+'<br>Expired: '+esc(u.expiredText||'-')+'<button onclick="show(\\''+esc(u.username)+'\\')">Lihat output</button></div>').join('')||'Tidak ada akun')}
-async function show(n){const d=await (await fetch('/slowdns/api/output?user='+encodeURIComponent(n))).json();
+async function show(n){const d=await (await fetch('/slowdns/api/output?user='+encodeURIComponent(n),{headers:authH()})).json();
  renderSections(n,d.sections)}
 list().catch(loginForm);
 </script></html>"""
+
+INJECT_JS = '// ROODYZAIN SlowDNS di dalam panel: menu SlowDNS di bottom-nav +\n// output SlowDNS/DNSTT di modal Configuration Links. Memakai sesi\n// panel yang sudah login (token localStorage + cookie sid), jadi\n// tidak ada login kedua. API: /panel/slowdns/api/* (slowdns-output.py).\n(function () {\n"use strict";\nif (window.__rzSlowdns) return;\nwindow.__rzSlowdns = true;\nvar API = "/panel/slowdns/api";\nfunction tok() { return localStorage.getItem("accessToken") || ""; }\nfunction api(path, opts) {\n  opts = opts || {};\n  opts.headers = Object.assign({}, opts.headers, { "Authorization": "Bearer " + tok() });\n  return fetch(API + path, opts);\n}\nfunction esc(s) {\n  return String(s == null ? "" : s).replace(/[&<>"\']/g, function (c) {\n    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", \'"\': "&quot;", "\'": "&#39;" }[c];\n  });\n}\nfunction copyText(v, btn) {\n  function done() { var t = btn.textContent; btn.textContent = "Tersalin"; setTimeout(function () { btn.textContent = t; }, 1500); }\n  if (navigator.clipboard && navigator.clipboard.writeText) {\n    navigator.clipboard.writeText(v).then(done).catch(function () { fb(); });\n  } else fb();\n  function fb() {\n    var ta = document.createElement("textarea"); ta.value = v;\n    document.body.appendChild(ta); ta.select();\n    try { document.execCommand("copy"); } catch (e) {}\n    document.body.removeChild(ta); done();\n  }\n}\nfunction sectionHtml(s) {\n  return \'<div style="border:1px solid var(--border,#334155);border-radius:12px;padding:14px;background:rgba(255,255,255,.02);margin-top:12px;text-align:left">\'\n    + \'<div style="font-weight:700;margin-bottom:8px">◇ \' + esc(s[0]) + \'</div>\'\n    + \'<div style="font-family:monospace;font-size:12px;word-break:break-all;white-space:pre-wrap;background:rgba(0,0,0,.25);padding:10px;border-radius:8px">\' + esc(s[1]) + \'</div>\'\n    + \'<button type="button" class="btn-sm btn-primary rz-copy" data-v="\' + esc(s[1]) + \'" style="margin-top:8px;padding:8px 16px">Salin</button></div>\';\n}\nfunction bindCopy(root) {\n  root.querySelectorAll(".rz-copy").forEach(function (b) {\n    if (b.dataset.rzBound) return; b.dataset.rzBound = "1";\n    b.addEventListener("click", function () { copyText(b.getAttribute("data-v"), b); });\n  });\n}\nfunction card(title, inner) {\n  return \'<div style="border:1px solid var(--border,#334155);border-radius:14px;padding:16px;background:var(--card,rgba(17,25,40,.65));margin-bottom:14px;text-align:left">\'\n    + \'<div style="font-weight:700;margin-bottom:10px">◇ \' + esc(title) + \'</div>\' + inner + \'</div>\';\n}\nvar view = null;\nfunction render(html) { if (view) { view.innerHTML = html; bindCopy(view); } }\nfunction showSections(name, sections) {\n  render(\'<button type="button" class="btn-sm btn-secondary" id="rzBack" style="padding:8px 16px;margin-bottom:12px">Kembali</button>\'\n    + card(name, sections.map(sectionHtml).join("")));\n  document.getElementById("rzBack").addEventListener("click", loadView);\n}\nasync function loadView() {\n  render(card("SlowDNS", "Memuat..."));\n  try {\n    var st = await (await api("/status")).json();\n    var svc = Object.keys(st.services).map(function (k) {\n      return esc(k) + ": " + (st.services[k] === "active" ? "jalan" : "<b>" + esc(st.services[k]) + "</b>");\n    }).join("<br>");\n    var users = (await (await api("/users")).json()).users || [];\n    var html = card("Status SlowDNS",\n        \'<div style="color:var(--muted,#94a3b8);font-size:13px;line-height:1.7">\' + svc\n        + "<br>Query terakhir: " + esc(st.last_query)\n        + "<br>Akun online (15 menit terakhir): " + (st.online.length ? esc(st.online.join(", ")) : "tidak ada") + "</div>"\n        + \'<button type="button" class="btn-sm btn-secondary" id="rzRefresh" style="margin-top:10px;padding:8px 16px">Refresh status</button>\')\n      + card("Akun Trial",\n        \'<div style="color:var(--muted,#94a3b8);font-size:13px;margin-bottom:10px">Buat akun trial 1 hari (VLESS+VMess+Trojan), output langsung tampil.</div>\'\n        + \'<button type="button" class="btn-sm btn-primary" id="rzTrial" style="padding:10px 18px">Buat trial 1 hari</button>\');\n    html += users.length ? users.map(function (u) {\n      return card(u.username,\n        \'<div style="color:var(--muted,#94a3b8);font-size:13px;margin-bottom:10px">\'\n        + esc((u.protocols || []).join(", ")) + "<br>Expired: " + esc(u.expiredText || "-") + "</div>"\n        + \'<button type="button" class="btn-sm btn-primary rz-out" data-u="\' + esc(u.username) + \'" style="padding:10px 18px">Lihat output</button>\');\n    }).join("") : card("Akun", "Tidak ada akun Xray.");\n    render(html);\n    document.getElementById("rzRefresh").addEventListener("click", loadView);\n    document.getElementById("rzTrial").addEventListener("click", async function () {\n      this.disabled = true; this.textContent = "Membuat...";\n      var r = await api("/trial", { method: "POST" });\n      var d = await r.json().catch(function () { return {}; });\n      if (!r.ok) { alert(d.error || "Gagal membuat trial"); loadView(); return; }\n      showSections(d.username, d.sections);\n    });\n    view.querySelectorAll(".rz-out").forEach(function (b) {\n      b.addEventListener("click", async function () {\n        var d = await (await api("/output?user=" + encodeURIComponent(b.dataset.u))).json();\n        showSections(b.dataset.u, d.sections || []);\n      });\n    });\n  } catch (e) {\n    render(card("SlowDNS", "Gagal memuat. Pastikan sudah login panel, lalu refresh."));\n  }\n}\nfunction ensureMenu() {\n  var nav = document.querySelector(".bottom-nav");\n  if (!nav || document.getElementById("navSlowdns")) return;\n  view = document.createElement("div");\n  view.id = "slowdns-view"; view.className = "view-section";\n  var anchor = document.getElementById("settings-view");\n  if (anchor && anchor.parentNode) anchor.parentNode.appendChild(view);\n  else return;\n  var btn = document.createElement("button");\n  btn.type = "button"; btn.className = "bottom-nav-item"; btn.id = "navSlowdns";\n  btn.innerHTML = \'<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle>\'\n    + \'<path d="M3 12h18M12 3c2.5 2.6 3.9 5.7 3.9 9S14.5 18.4 12 21c-2.5-2.6-3.9-5.7-3.9-9S9.5 5.6 12 3z"></path></svg>\'\n    + \'<span class="nav-label">SlowDNS</span>\';\n  btn.addEventListener("click", function () {\n    if (typeof switchTab === "function") switchTab(btn, "slowdns-view");\n    loadView();\n  });\n  nav.appendChild(btn);\n}\n// Output SlowDNS/DNSTT sekalian di modal Configuration Links panel.\nfunction currentUser() {\n  try { return xrayCurrentUser || ""; } catch (e) { return ""; }\n}\nfunction injectModal() {\n  document.querySelectorAll(".swal2-popup").forEach(function (popup) {\n    var title = popup.querySelector(".swal2-title");\n    if (!title || title.textContent.indexOf("Configuration Links") < 0) return;\n    if (popup.querySelector(".rz-slowdns-modal")) return;\n    var user = currentUser();\n    if (!user) return;\n    var box = document.createElement("div");\n    box.className = "rz-slowdns-modal";\n    box.innerHTML = \'<div style="margin-top:12px;color:var(--muted,#94a3b8);font-size:13px">Memuat SlowDNS/DNSTT...</div>\';\n    var container = popup.querySelector("[data-xray-config]") || popup.querySelector(".swal2-html-container");\n    if (!container) return;\n    container.appendChild(box);\n    api("/output?user=" + encodeURIComponent(user)).then(function (r) { return r.json(); })\n      .then(function (d) {\n        // Modal sudah menampilkan link WS; di sini SlowDNS/DNSTT saja.\n        var secs = (d.sections || []).filter(function (s) {\n          return /SlowDNS|HC |1FTunnel|DNSTT|Catatan/.test(s[0]);\n        });\n        box.innerHTML = secs.map(sectionHtml).join("");\n        bindCopy(box);\n      })\n      .catch(function () { box.innerHTML = ""; });\n  });\n}\nvar obs = new MutationObserver(function () { ensureMenu(); injectModal(); });\nobs.observe(document.documentElement, { childList: true, subtree: true });\ndocument.addEventListener("DOMContentLoaded", function () { ensureMenu(); });\nensureMenu();\n})();\n'
 
 SESSIONS = {}
 class H(BaseHTTPRequestHandler):
@@ -224,43 +261,74 @@ class H(BaseHTTPRequestHandler):
         self.send_response(code); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def session(self):
+        # Sesi panel (token + cookie sid) didahulukan; kalau tidak ada,
+        # sesi login password /slowdns/ sendiri.
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Bearer ") and auth[7:].strip():
+            return (None, auth[7:].strip(), self.headers.get("Cookie", ""))
         sid = dict(p.split("=",1) for p in self.headers.get("Cookie","").split("; ") if "=" in p).get("rzslow")
         return SESSIONS.get(sid)
+    def norm(self, path):
+        # /panel/slowdns/* dan /slowdns/* satu handler yang sama.
+        if path.startswith("/panel/slowdns"):
+            return "/slowdns" + path[len("/panel/slowdns"):]
+        return path
+    def send_bytes(self, b, ctype, code=200):
+        self.send_response(code); self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def panel_html(self):
+        # Halaman panel diproxy supaya script menu SlowDNS bisa
+        # disisipkan; aset + API panel tetap langsung ke panel.
+        req = urllib.request.Request("http://127.0.0.1:3000/panel/",
+                                     headers={"Cookie": self.headers.get("Cookie", "")})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                html = r.read().decode("utf-8", "replace")
+        except Exception:
+            return self.send_json({"error": "panel tidak terjangkau"}, 502)
+        tag = '<script src="/panel/slowdns/inject.js"></script>'
+        if "slowdns/inject.js" not in html:
+            html = html.replace("</body>", tag + "</body>", 1) if "</body>" in html else html + tag
+        self.send_bytes(html.encode(), "text/html; charset=utf-8")
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
-        if u.path in ("/slowdns", "/slowdns/"):
-            b = PAGE.encode(); self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b); return
+        if u.path in ("/panel", "/panel/"):
+            return self.panel_html()
+        if u.path == "/panel/slowdns/inject.js":
+            return self.send_bytes(INJECT_JS.encode(), "application/javascript; charset=utf-8")
+        path = self.norm(u.path)
+        if path in ("/slowdns", "/slowdns/"):
+            return self.send_bytes(PAGE.encode(), "text/html; charset=utf-8")
         s = self.session()
         if not s: return self.send_json({"error":"login"}, 401)
-        op, tok = s
-        if u.path == "/slowdns/api/users":
-            return self.send_json(api_get(op, tok, "/services/xray/users"))
-        if u.path == "/slowdns/api/output":
+        if path == "/slowdns/api/users":
+            return self.send_json(api_get(s, "/services/xray/users"))
+        if path == "/slowdns/api/output":
             name = urllib.parse.parse_qs(u.query)["user"][0]
-            users = api_get(op, tok, "/services/xray/users")["users"]
+            users = api_get(s, "/services/xray/users")["users"]
             usr = next((x for x in users if x["username"] == name), None)
             if not usr: return self.send_json({"error":"not found"}, 404)
             return self.send_json({"sections": links(usr) + slowdns(usr) + anti_bengong()})
-        if u.path == "/slowdns/api/status":
+        if path == "/slowdns/api/status":
+            if not auth_valid(s): return self.send_json({"error":"login"}, 401)
             return self.send_json(slowdns_status())
-        if u.path == "/slowdns/api/update/status":
+        if path == "/slowdns/api/update/status":
+            if not auth_valid(s): return self.send_json({"error":"login"}, 401)
             return self.send_json({"installed": installed_version(),
                                    "latest": latest_version(),
                                    "log": update_log_tail()})
         self.send_json({"error":"not found"}, 404)
     def do_POST(self):
-        path = urllib.parse.urlparse(self.path).path
+        path = self.norm(urllib.parse.urlparse(self.path).path)
         if path == "/slowdns/api/trial":
             s = self.session()
             if not s: return self.send_json({"error":"login"}, 401)
-            op, tok = s
             import secrets
             for _ in range(5):
                 name = "trial" + secrets.token_hex(2)
                 try:
-                    d = api_post(op, tok, "/services/xray/users",
+                    d = api_post(s, "/services/xray/users",
                                  {"username": name,
                                   "protocols": ["vless", "vmess", "trojan"],
                                   "expired": "1", "devicesLimit": "3",
@@ -268,7 +336,7 @@ class H(BaseHTTPRequestHandler):
                 except Exception as e:
                     return self.send_json({"error": f"gagal membuat trial: {e}"}, 500)
                 if d.get("success"):
-                    users = api_get(op, tok, "/services/xray/users")["users"]
+                    users = api_get(s, "/services/xray/users")["users"]
                     usr = next((x for x in users if x["username"] == name), None)
                     if usr:
                         return self.send_json({"username": name,
@@ -276,7 +344,8 @@ class H(BaseHTTPRequestHandler):
                     return self.send_json({"error": "trial dibuat tapi tidak ditemukan"}, 500)
             return self.send_json({"error": "gagal membuat trial (nama bentrok)"}, 500)
         if path == "/slowdns/api/update/run":
-            if not self.session(): return self.send_json({"error":"login"}, 401)
+            s = self.session()
+            if not s or not auth_valid(s): return self.send_json({"error":"login"}, 401)
             try:
                 subprocess.run(["systemctl", "start", "--no-block",
                                 "roodyzain-panel-update.service"],
@@ -287,9 +356,9 @@ class H(BaseHTTPRequestHandler):
         if path != "/slowdns/api/login":
             return self.send_json({"error":"not found"}, 404)
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-        try: op, tok = api_login(body.get("password",""))
+        try: sess = api_login(body.get("password",""))
         except Exception: return self.send_json({"error":"password salah"}, 401)
-        import secrets; sid = secrets.token_hex(16); SESSIONS[sid] = (op, tok)
+        import secrets; sid = secrets.token_hex(16); SESSIONS[sid] = sess
         b = b'{"success":true}'; self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Set-Cookie", f"rzslow={sid}; Path=/slowdns; HttpOnly; SameSite=Lax")

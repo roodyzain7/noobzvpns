@@ -18,6 +18,15 @@ SHA-256. Service-nya belum aktif otomatis: delegasikan NS
 contoh unit `slowdns-roodyzain.service.example`. Detail:
 [slowdns-roodyzain/README.md](slowdns-roodyzain/README.md).
 
+SlowDNS satu panel: sesudah login panel, menu **SlowDNS** muncul di
+navigasi bawah panel (status SlowDNS, buat trial 1 hari, output akun
+lengkap WS + HC + 1FTunnel + DNSTT VLESS/VMess/Trojan type CAA,
+catatan anti-bengong + MTU, tombol Salin) tanpa login kedua, dan
+output SlowDNS/DNSTT sekalian tampil di modal **Configuration
+Links**. Routing HAProxy-nya dipasang `apply-haproxy-routing.py`
+(idempoten, dijalankan ulang tiap update otomatis 6 jam); halaman
+lama `/slowdns/` tetap ada sebagai cadangan.
+
 ---
 
 # NoobzVpn-Server

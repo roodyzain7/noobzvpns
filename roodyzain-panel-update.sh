@@ -58,6 +58,12 @@ if ! sync_master slowdns-output.py /usr/local/bin/slowdns-output.py "python3 -m 
   systemctl try-restart slowdns-output.service 2>/dev/null || true
 fi
 sync_master roodyzain-panel-update.sh /usr/local/bin/roodyzain-panel-update.sh "bash -n"
+sync_master apply-haproxy-routing.py /usr/local/bin/apply-haproxy-routing.py "python3 -m py_compile"
+# Routing SlowDNS di dalam panel dipasang ulang tiap update, supaya
+# tidak hilang kalau panel menulis ulang haproxy.cfg.
+if [ -f /usr/local/bin/apply-haproxy-routing.py ]; then
+  python3 /usr/local/bin/apply-haproxy-routing.py >>"$LOG" 2>&1 || log "apply-haproxy-routing gagal, routing lama dipertahankan"
+fi
 
 # --- binary SlowDNS gabungan ROODYZAIN dari master ---
 # Dikemas gzip+base64 terpotong di slowdns-roodyzain/; hanya diganti bila
