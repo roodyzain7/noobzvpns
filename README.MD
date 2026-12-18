@@ -20,8 +20,8 @@ contoh unit `slowdns-roodyzain.service.example`. Detail:
 
 SlowDNS satu panel: sesudah login panel, menu **SlowDNS** muncul di
 navigasi bawah panel (status SlowDNS, buat trial 1 hari, output akun
-lengkap WS + HC + 1FTunnel + DNSTT VLESS/Trojan type CAA
-(DNSTT VMess tidak ditampilkan, DeemXray menolak import-nya),
+lengkap WS + HC + 1FTunnel + DNSTT VLESS type CAA
+(DNSTT VMess/Trojan tidak ditampilkan, DeemXray menolak import-nya),
 catatan anti-bengong + MTU, tombol Salin) tanpa login kedua, dan
 output SlowDNS/DNSTT sekalian tampil di modal **Configuration
 Links**. Routing HAProxy-nya dipasang `apply-haproxy-routing.py`

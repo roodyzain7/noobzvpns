@@ -31,10 +31,8 @@ FT_NS, FT_KEY = CFG["ft_ns"], CFG["ft_key"]
 # Nameserver DNSTT DeemXray; config lama tanpa dnstt_ns diturunkan
 # dari host (noob.example.com -> dnstt.noob.example.com).
 DNSTT_NS = CFG["dnstt_ns"] or (("dnstt." + HOST) if HOST else "")
-# DNSTT Trojan domain sendiri (dnstt-trojan.<host>), VLESS tetap
-# DNSTT_NS. DNSTT VMess tidak ditampilkan: parser DeemXray menolak
-# import-nya (terbukti di HP 18 Des 2026, walau aid/security ditambah).
-DNSTT_TROJAN_NS = ("dnstt-trojan." + HOST) if HOST else ""
+# DNSTT hanya VLESS yang ditampilkan: parser DeemXray menolak
+# import DNSTT VMess dan Trojan (terbukti di HP 18 Des 2026).
 
 # Auth = (opener|None, token, cookie|None). Dua jalur:
 # 1) login password di /slowdns/ -> opener+token (cookie di opener).
@@ -150,12 +148,6 @@ def slowdns(u):
                         f"dnstt://{uuid}@{HOST}:53?protocol=vless&domain={DNSTT_NS}"
                         f"&dns=1.1.1.1%3A53&qtype=CAA&transport=udp&utls=none#{name}-DNSTT"))
             out.append(("DNSTT Nameserver", DNSTT_NS))
-            out.append(("DNSTT Type", "CAA"))
-        elif p == "trojan":
-            out.append(("DNSTT DeemXray (Trojan)",
-                        f"dnstt://{uuid}@{HOST}:53?protocol=trojan&domain={DNSTT_TROJAN_NS}"
-                        f"&dns=1.1.1.1%3A53&qtype=CAA&transport=udp&utls=none#{name}-DNSTT-trojan"))
-            out.append(("DNSTT Nameserver", DNSTT_TROJAN_NS))
             out.append(("DNSTT Type", "CAA"))
         path = {"vless":"/vless","vmess":"/vmess","trojan":"/trojan"}.get(p)
         if path:
