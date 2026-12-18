@@ -139,9 +139,11 @@ def slowdns(u):
     name, uuid, out = u["username"], u["uuid"], []
     for p in u.get("protocols", []):
         if p == "vless":
-            out.append(("SlowDNS HC (VLESS)", f"vless://{uuid}@{HOST}:443?encryption=none&security=none&type=tcp#{name}-HC"))
-            out.append(("HC Nameserver", HC_NS)); out.append(("HC Public Key", HC_KEY))
-            out.append(("HC Type", "NULL")); out.append(("DNS Server", DNS))
+            # SlowDNS HC tidak ditampilkan: aplikasi HC menolak
+            # handshake binary kita (butuh identitas server resmi
+            # pengembang HTTP Custom), terbukti tidak connect di HP
+            # 18 Des 2026 walau setting disamakan 1FTunnel port 80 WS.
+            # Yang jalan: 1FTunnel + DNSTT DeemXray.
             # DNSTT DeemXray: protokolnya sendiri di dalam Xray,
             # tanpa public key; type CAA terbukti connect.
             out.append(("DNSTT DeemXray (VLESS)",
