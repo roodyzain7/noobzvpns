@@ -128,6 +128,54 @@ sync_slowdns_binary() {
   fi
 }
 sync_slowdns_binary
+
+# --- core Xray (xray.bin, cocok DeemXray versi update) dari master ---
+# Dikemas gzip+base64 terpotong 8 bagian di xray-core/; hanya diganti
+# bila SHA-256 di repo beda dari binary terpasang (idempoten, SHA sama =
+# tidak download, tidak restart). Rakitan diverifikasi SHA + dites ke
+# config Xray yang ada sebelum mengganti; binary lama di-backup dan
+# dikembalikan bila xray gagal bangun sesudah restart.
+sync_xray_core() {
+  local dst=/usr/local/bin/xray cfg="" want have ok=1 p
+  curl -fsSL --max-time 60 -o "$TMP/xray.sha256" "$RAW/xray-core/xray.sha256" 2>/dev/null \
+    || { log "xray-core: tidak ada di master, lewati"; return 0; }
+  want="$(awk '{print $1}' "$TMP/xray.sha256")"
+  have="$(sha256sum "$dst" 2>/dev/null | awk '{print $1}')"
+  [ -n "$want" ] || { log "xray-core: SHA repo kosong, lewati"; return 0; }
+  [ "$want" = "$have" ] && { log "xray-core: sudah sama dengan repo, lewati"; return 0; }
+  : > "$TMP/xray.gz.b64"
+  for p in 1 2 3 4 5 6 7 8; do
+    curl -fsSL --max-time 120 -o "$TMP/xray.part$p" "$RAW/xray-core/xray.gz.b64.part$p" 2>/dev/null || ok=0
+    cat "$TMP/xray.part$p" >> "$TMP/xray.gz.b64" 2>/dev/null || ok=0
+  done
+  if [ "$ok" != 1 ] || ! base64 -d "$TMP/xray.gz.b64" 2>/dev/null | gzip -dc > "$TMP/xray" 2>/dev/null; then
+    log "xray-core: download/rakit gagal, lewati"; return 0
+  fi
+  echo "$want  $TMP/xray" | sha256sum -c - >/dev/null 2>&1 \
+    || { log "xray-core: SHA-256 tidak cocok, batal"; return 0; }
+  chmod 755 "$TMP/xray"
+  for c in /usr/local/etc/xray/config.json /etc/xray/config.json; do
+    [ -f "$c" ] && { cfg="$c"; break; }
+  done
+  if [ -n "$cfg" ] && ! "$TMP/xray" run -test -config "$cfg" >/dev/null 2>&1; then
+    log "xray-core: tes config $cfg gagal, batal, binary lama dipertahankan"; return 0
+  fi
+  [ -f "$dst" ] && cp -a "$dst" "$dst.bak-update"
+  install -m 755 "$TMP/xray" "$dst.new" && mv "$dst.new" "$dst" \
+    || { log "xray-core: pasang gagal"; return 0; }
+  log "xray-core diperbarui dari master ($want)"
+  if systemctl cat xray.service >/dev/null 2>&1; then
+    if systemctl restart xray.service 2>/dev/null \
+       && systemctl is-active --quiet xray.service; then
+      log "xray.service restart OK"
+    else
+      log "xray.service gagal bangun, rollback binary lama"
+      [ -f "$dst.bak-update" ] && install -m 755 "$dst.bak-update" "$dst.new" && mv "$dst.new" "$dst"
+      systemctl restart xray.service 2>/dev/null || true
+    fi
+  fi
+}
+sync_xray_core
 # unit systemd ikut disinkron supaya timer/service tidak tertinggal versi lama
 unit_changed=0
 sync_master roodyzain-panel-update.service /etc/systemd/system/roodyzain-panel-update.service "true" || unit_changed=1

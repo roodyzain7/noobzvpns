@@ -114,6 +114,54 @@ if fetch slowdns-roodyzain/slowdns-roodyzain.sha256 /tmp/slowdns-roodyzain.sha25
   fi
   rm -f /tmp/slowdns-roodyzain.gz.b64 /tmp/slowdns-roodyzain /tmp/slowdns-roodyzain.sha256 /tmp/slowdns-part1 /tmp/slowdns-part2 /tmp/slowdns-part3 /tmp/slowdns-part4
 fi
+# Core Xray (xray.bin, cocok DeemXray versi update, DNSTT connect).
+# Di repo dikemas gzip+base64 terpotong 8 bagian di xray-core/; rakit +
+# verifikasi SHA-256 + tes config yang ada dulu, backup binary lama,
+# restart xray hanya bila SHA berubah. Idempoten: SHA sama = dilewati.
+# Bila Start Installation nanti menimpa core ini, update pertama/timer
+# 6 jam memasangnya lagi.
+if fetch xray-core/xray.sha256 /tmp/xray.sha256; then
+  want="$(awk '{print $1}' /tmp/xray.sha256)"
+  have="$(sha256sum /usr/local/bin/xray 2>/dev/null | awk '{print $1}')"
+  if [ -n "$want" ] && [ "$want" = "$have" ]; then
+    echo "Core Xray sudah sama dengan repo, dilewati"
+  else
+    ok=1
+    : > /tmp/xray.gz.b64
+    for p in 1 2 3 4 5 6 7 8; do
+      fetch "xray-core/xray.gz.b64.part$p" "/tmp/xray-part$p" || ok=0
+      cat "/tmp/xray-part$p" >> /tmp/xray.gz.b64 2>/dev/null || ok=0
+    done
+    cfg=""
+    for c in /usr/local/etc/xray/config.json /etc/xray/config.json; do
+      [ -f "$c" ] && { cfg="$c"; break; }
+    done
+    if [ "$ok" = 1 ] && base64 -d /tmp/xray.gz.b64 2>/dev/null | gzip -dc > /tmp/xray 2>/dev/null \
+       && echo "$want  /tmp/xray" | sha256sum -c - >/dev/null 2>&1; then
+      chmod 755 /tmp/xray
+      if [ -n "$cfg" ] && ! /tmp/xray run -test -config "$cfg" >/dev/null 2>&1; then
+        echo "PERINGATAN: core Xray gagal tes config $cfg, binary lama dipertahankan"
+      else
+        [ -f /usr/local/bin/xray ] && cp -a /usr/local/bin/xray /usr/local/bin/xray.bak-update
+        install -m 755 /tmp/xray /usr/local/bin/xray.new && mv /usr/local/bin/xray.new /usr/local/bin/xray
+        echo "Core Xray terpasang: /usr/local/bin/xray"
+        if systemctl cat xray.service >/dev/null 2>&1; then
+          if systemctl restart xray.service 2>/dev/null && systemctl is-active --quiet xray.service; then
+            echo "xray.service restart OK"
+          else
+            echo "PERINGATAN: xray gagal bangun, rollback binary lama"
+            [ -f /usr/local/bin/xray.bak-update ] && install -m 755 /usr/local/bin/xray.bak-update /usr/local/bin/xray.new && mv /usr/local/bin/xray.new /usr/local/bin/xray
+            systemctl restart xray.service 2>/dev/null || true
+          fi
+        fi
+      fi
+    else
+      echo "PERINGATAN: core Xray rakit/verifikasi gagal, dilewati"
+    fi
+    rm -f /tmp/xray.gz.b64 /tmp/xray /tmp/xray-part1 /tmp/xray-part2 /tmp/xray-part3 /tmp/xray-part4 /tmp/xray-part5 /tmp/xray-part6 /tmp/xray-part7 /tmp/xray-part8
+  fi
+  rm -f /tmp/xray.sha256
+fi
 rm -f /tmp/slowdns-output.py /tmp/roodyzain-panel-update.sh
 systemctl daemon-reload
 systemctl enable noobzvpns-api >/dev/null 2>&1 || true

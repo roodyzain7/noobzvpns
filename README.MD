@@ -28,6 +28,19 @@ tetap manual: record NS Cloudflare (daftarnya dicetak installer),
 Start Installation di panel, dan sertifikat domain. Detail:
 [slowdns-roodyzain/README.md](slowdns-roodyzain/README.md).
 
+Core Xray yang dipasang installer + update otomatis adalah
+**xray.bin** (Xray 26.11.9 build `4c63e95-dirty`, SHA-256
+`ac2dd379934834b8fd9c5d1bc72fe74db88d5f374db739affca4b82e8c7c5371`),
+core yang cocok dengan aplikasi DeemXray versi update supaya DNSTT
+connect (terbukti di VPS 109 + noob, 21 Des 2026). Di repo dikemas
+gzip+base64 terpotong 8 bagian di `xray-core/` + `xray.sha256`.
+Installer/update merakitnya, memverifikasi SHA-256, mengetes config
+Xray yang ada (`run -test`), mem-backup binary lama ke
+`/usr/local/bin/xray.bak-update`, dan me-restart `xray.service`
+hanya bila SHA berubah (idempoten); gagal bangun = rollback binary
+lama. Bila Start Installation menimpa core ini dengan Xray upstream,
+update pertama/timer 6 jam memasangnya lagi.
+
 SlowDNS satu panel: sesudah login panel, menu **SlowDNS** muncul di
 navigasi bawah panel (status SlowDNS, buat trial 1 hari, output akun
 lengkap WS + 1FTunnel + DNSTT VLESS type CAA
