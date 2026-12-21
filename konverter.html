@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Konverter Akun ke Clash Meta</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b1220;color:#e8eefc}
+main{max-width:720px;margin:auto;padding:20px 16px 40px}
+h1{font-size:24px;margin:8px 0 4px}.sub{color:#9fb0d0;margin:0 0 18px;line-height:1.5}
+.card{background:#121c31;border:1px solid #223254;border-radius:16px;padding:16px;margin:14px 0}
+label{font-weight:700;display:block;margin-bottom:8px}
+textarea{width:100%;min-height:130px;border-radius:12px;border:1px solid #2b3d63;background:#0b1220;color:#e8eefc;padding:12px;font:13px ui-monospace,monospace}
+#out{min-height:220px}
+button{border:0;border-radius:12px;padding:13px 16px;font-weight:700;font-size:15px;cursor:pointer}
+.primary{background:#3b82f6;color:white;width:100%}.row{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
+.ghost{background:#1c2a47;color:#e8eefc}.msg{min-height:22px;color:#7ee2a8;margin-top:10px}.err{color:#ff9a9a}
+ol{line-height:1.65;color:#c7d3ee;padding-left:22px}code{background:#0b1220;padding:2px 6px;border-radius:6px;color:#9fd0ff;word-break:break-all}
+.small{color:#9fb0d0;font-size:13px;line-height:1.55}
+</style></head><body><main>
+<h1>Konverter Akun ke Clash Meta</h1>
+<p class="sub">Tempel link akun dari panel/bot, jadi file config Clash Meta siap import, lengkap dengan web UI di port 9090. Semua diproses di HP ini, tidak dikirim ke mana-mana, jalan tanpa internet.</p>
+
+<div class="card">
+<label for="in">1. Tempel link akun (boleh banyak, satu baris satu akun)</label>
+<textarea id="in" placeholder="vless://...&#10;vmess://...&#10;trojan://..."></textarea>
+<div style="height:10px"></div>
+<label for="format" style="margin-top:14px">Format config</label>
+<select id="format" style="width:100%;padding:12px;border-radius:12px;border:1px solid #2b3d63;background:#0b1220;color:#e8eefc">
+<option value="clash">Clash Meta (config.yaml)</option>
+<option value="singbox">sing-box (config.json)</option>
+</select>
+<label for="split" style="margin-top:14px">Pisah trafik</label>
+<select id="split" style="width:100%;padding:12px;border-radius:12px;border:1px solid #2b3d63;background:#0b1220;color:#e8eefc">
+<option value="lengkap">Lengkap: Indonesia + iklan diblokir + per aplikasi</option>
+<option value="indo">Indonesia langsung, sisanya VPN</option>
+<option value="semua">Semua lewat VPN</option>
+<option value="langsung">Semua langsung, VPN manual per situs</option>
+</select>
+<label for="direct" style="margin-top:14px">Situs yang selalu langsung (satu baris satu domain, boleh kosong)</label>
+<textarea id="direct" style="min-height:70px" placeholder="dana.id&#10;shopee.co.id"></textarea>
+<label for="proxy" style="margin-top:14px">Situs yang selalu lewat VPN (satu baris satu domain, boleh kosong)</label>
+<textarea id="proxy" style="min-height:70px" placeholder="youtube.com&#10;google.com"></textarea>
+<label for="apps" style="margin-top:14px">Aplikasi yang selalu langsung (nama paket, satu baris satu, boleh kosong)</label>
+<textarea id="apps" style="min-height:70px" placeholder="id.dana&#10;com.shopee.id"></textarea>
+<div style="height:10px"></div>
+<button class="primary" id="go">Buat Config Clash Meta</button>
+<div class="msg" id="msg"></div>
+</div>
+
+<div class="card">
+<label for="out">2. Hasil config</label>
+<textarea id="out" readonly placeholder="Hasil YAML muncul di sini"></textarea>
+<div class="row">
+<button class="ghost" id="dl">Unduh config.yaml</button>
+<button class="ghost" id="cp">Salin Config</button>
+</div>
+</div>
+
+<div class="card">
+<label>3. Cara pakai</label>
+<ol>
+<li>Unduh <code>config.yaml</code> dari tombol di atas.</li>
+<li>Buka Clash Meta for Android → <b>Profil</b> → <b>+</b> → <b>File</b> → pilih file itu → simpan, lalu pilih profilnya.</li>
+<li>Nyalakan VPN di aplikasi (izin VPN Android muncul sekali).</li>
+<li>Buka web UI-nya di browser: <code>http://127.0.0.1:9090/ui/</code> — pertama kali butuh internet sebentar buat mengunduh dashboard-nya, sesudah itu tersimpan.</li>
+<li>Kalau <code>/ui/</code> belum kebuka, pakai dashboard online <code>https://d.metacubex.one</code>, isi backend <code>http://127.0.0.1:9090</code>, secret dikosongkan.</li>
+</ol>
+<p class="small">Catatan: SlowDNS/DNSTT (1FTunnel, DeemXray, HC) tidak bisa masuk Clash Meta — itu tetap pakai aplikasi masing-masing. Yang masuk sini akun biasa: VLESS, VMess, Trojan, Shadowsocks (WS/gRPC/TLS).</p>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const q=v=>JSON.stringify(String(v));
+function b64d(s){s=s.trim().replace(/-/g,'+').replace(/_/g,'/');while(s.length%4)s+='=';const bin=atob(s);const bytes=Uint8Array.from(bin,c=>c.charCodeAt(0));return new TextDecoder().decode(bytes)}
+function netOpts(p,type,host,path,svc){
+  if(type==='ws'||type==='websocket'){p.push('    network: "ws"');p.push('    ws-opts:');p.push('      path: '+q(path||'/'));if(host){p.push('      headers:');p.push('        Host: '+q(host))}}
+  else if(type==='grpc'){p.push('    network: "grpc"');p.push('    grpc-opts:');p.push('      grpc-service-name: '+q(svc||path||''))}
+  else if(type==='h2'||type==='http'){p.push('    network: "h2"');p.push('    h2-opts:');p.push('      path: '+q(path||'/'));if(host)p.push('      host: ['+q(host)+']')}
+}
+function parse(line){
+  line=line.trim(); if(!line) return null;
+  if(line.startsWith('vmess://')){
+    const j=JSON.parse(b64d(line.slice(8)));
+    const p=['  - name: '+q(j.ps||'VMess'),'    type: "vmess"','    server: '+q(j.add),'    port: '+parseInt(j.port),'    uuid: '+q(j.id),'    alterId: '+(parseInt(j.aid)||0),'    cipher: "auto"','    udp: true'];
+    if(j.tls==='tls'||j.tls===true){p.push('    tls: true');if(j.sni||j.host)p.push('    servername: '+q(j.sni||j.host))}
+    netOpts(p,j.net,j.host,j.path,j.path);
+    return {name:j.ps||'VMess',yaml:p.join('\n')};
+  }
+  if(line.startsWith('ss://')){
+    let rest=line.slice(5),name='Shadowsocks';
+    const h=rest.indexOf('#'); if(h>=0){name=decodeURIComponent(rest.slice(h+1))||name;rest=rest.slice(0,h)}
+    let method,pass,server,port;
+    if(rest.includes('@')){const [cred,addr]=rest.split('@');const dec=b64d(cred);const i=dec.indexOf(':');method=dec.slice(0,i);pass=dec.slice(i+1);const j=addr.lastIndexOf(':');server=addr.slice(0,j);port=addr.slice(j+1)}
+    else{const dec=b64d(rest);const m=dec.match(/^([^:]+):(.+)@(.+):(\d+)$/);if(!m)throw new Error('ss');method=m[1];pass=m[2];server=m[3];port=m[4]}
+    const p=['  - name: '+q(name),'    type: "ss"','    server: '+q(server),'    port: '+parseInt(port),'    cipher: '+q(method),'    password: '+q(pass),'    udp: true'];
+    return {name,yaml:p.join('\n')};
+  }
+  const u=new URL(line);
+  const proto=u.protocol.replace(':','');
+  if(proto!=='vless'&&proto!=='trojan') throw new Error(proto);
+  const s=u.searchParams;
+  const name=decodeURIComponent(u.hash.slice(1))||proto.toUpperCase();
+  const p=['  - name: '+q(name),'    type: '+q(proto),'    server: '+q(u.hostname),'    port: '+(parseInt(u.port)||443),'    udp: true'];
+  if(proto==='vless'){p.push('    uuid: '+q(decodeURIComponent(u.username)));if(s.get('flow'))p.push('    flow: '+q(s.get('flow')))}
+  else p.push('    password: '+q(decodeURIComponent(u.username)));
+  const sec=(s.get('security')||(proto==='trojan'?'tls':'')).toLowerCase();
+  if(sec==='tls'||sec==='reality'){
+    p.push('    tls: true');
+    const sni=s.get('sni')||s.get('peer')||s.get('host');
+    if(sni)p.push('    servername: '+q(sni));
+    if(s.get('fp'))p.push('    client-fingerprint: '+q(s.get('fp')));
+    if(s.get('allowInsecure')==='1'||s.get('insecure')==='1')p.push('    skip-cert-verify: true');
+    if(sec==='reality'){p.push('    reality-opts:');p.push('      public-key: '+q(s.get('pbk')||''));if(s.get('sid'))p.push('      short-id: '+q(s.get('sid')))}
+  }
+  netOpts(p,(s.get('type')||'tcp').toLowerCase(),s.get('host'),s.get('path'),s.get('serviceName'));
+  return {name,yaml:p.join('\n')};
+}
+
+function sbProxy(line,tag){
+  line=line.trim();
+  if(line.startsWith('vmess://')){
+    const j=JSON.parse(b64d(line.slice(8)));
+    const o={type:'vmess',tag,server:j.add,server_port:parseInt(j.port),uuid:j.id,alter_id:parseInt(j.aid)||0,security:'auto'};
+    if(j.tls==='tls'){o.tls={enabled:true,server_name:j.sni||j.host||j.add}}
+    if(j.net==='ws')o.transport={type:'ws',path:j.path||'/',headers:j.host?{Host:j.host}:{}};
+    else if(j.net==='grpc')o.transport={type:'grpc',service_name:j.path||''};
+    else if(j.net==='h2'||j.net==='http')o.transport={type:'http',path:j.path||'/',host:j.host?[j.host]:[]};
+    return o;
+  }
+  if(line.startsWith('ss://')){
+    let rest=line.slice(5);const h=rest.indexOf('#');if(h>=0)rest=rest.slice(0,h);
+    let method,pass,server,port;
+    if(rest.includes('@')){const[cred,addr]=rest.split('@');const dec=b64d(cred);const i=dec.indexOf(':');method=dec.slice(0,i);pass=dec.slice(i+1);const j=addr.lastIndexOf(':');server=addr.slice(0,j);port=addr.slice(j+1)}
+    else{const m=b64d(rest).match(/^([^:]+):(.+)@(.+):(\d+)$/);method=m[1];pass=m[2];server=m[3];port=m[4]}
+    return {type:'shadowsocks',tag,server,server_port:parseInt(port),method,password:pass};
+  }
+  const u=new URL(line),proto=u.protocol.replace(':',''),q2=u.searchParams;
+  const o={type:proto,tag,server:u.hostname,server_port:parseInt(u.port)||443};
+  if(proto==='vless'){o.uuid=decodeURIComponent(u.username);if(q2.get('flow'))o.flow=q2.get('flow')}
+  else o.password=decodeURIComponent(u.username);
+  const sec=(q2.get('security')||(proto==='trojan'?'tls':'')).toLowerCase();
+  if(sec==='tls'||sec==='reality'){
+    o.tls={enabled:true,server_name:q2.get('sni')||q2.get('host')||u.hostname};
+    if(q2.get('fp'))o.tls.utls={enabled:true,fingerprint:q2.get('fp')};
+    if(q2.get('allowInsecure')==='1')o.tls.insecure=true;
+    if(sec==='reality')o.tls.reality={enabled:true,public_key:q2.get('pbk')||'',short_id:q2.get('sid')||''};
+  }
+  const t=(q2.get('type')||'tcp').toLowerCase();
+  if(t==='ws'||t==='websocket')o.transport={type:'ws',path:q2.get('path')||'/',headers:q2.get('host')?{Host:q2.get('host')}:{}};
+  else if(t==='grpc')o.transport={type:'grpc',service_name:q2.get('serviceName')||q2.get('path')||''};
+  else if(t==='h2'||t==='http')o.transport={type:'http',path:q2.get('path')||'/',host:q2.get('host')?[q2.get('host')]:[]};
+  return o;
+}
+function buildSingbox(lines,split,customDomains,proxyDomains,apps){
+  const outs=[],tags=[],seen={};let bad=0;
+  for(const line of lines){
+    try{const r=parse(line);if(!r)continue;let n=r.name;
+      if(seen[n]){seen[n]++;n=n+'-'+seen[n]}else seen[n]=1;
+      outs.push(sbProxy(line,n));tags.push(n);
+    }catch(e){bad++}
+  }
+  if(!outs.length)throw new Error('Tidak ada link yang terbaca.');
+  const indo=['.id','dana.id','ovo.id','gopay.co.id','shopee.co.id','tokopedia.com','bukalapak.com','gojek.com','grab.com','bca.co.id','bri.co.id','mandiri.co.id','bni.co.id','seabank.co.id','xl.co.id','telkomsel.com','indosat.com','tri.co.id','axis.co.id'];
+  const rules=[{ip_is_private:true,outbound:'direct'}];
+  if(split==='lengkap')rules.push({domain_suffix:['doubleclick.net','googlesyndication.com','googleadservices.com','adservice.google.com','ads.facebook.com','connect.facebook.net'],outbound:'block'});
+  if(proxyDomains&&proxyDomains.length)rules.push({domain_suffix:proxyDomains,outbound:'PILIH'});
+  if(customDomains.length)rules.push({domain_suffix:customDomains,outbound:'direct'});
+  if(apps&&apps.length)rules.push({package_name:apps,outbound:'direct'});
+  if(split==='indo'||split==='lengkap')rules.push({domain_suffix:indo,outbound:'direct'});
+  const cfg={
+    log:{level:'info'},
+    dns:{servers:[{tag:'dns-remote',address:'https://8.8.8.8/dns-query',detour:'PILIH'},{tag:'dns-direct',address:'local',detour:'direct'}],final:'dns-remote',strategy:'ipv4_only'},
+    inbounds:[{type:'tun',tag:'tun-in',address:['172.19.0.1/30'],auto_route:true,strict_route:true,stack:'mixed'}],
+    outbounds:[{type:'selector',tag:'PILIH',outbounds:[...tags,'direct'],default:tags[0]},
+      {type:'urltest',tag:'OTOMATIS',outbounds:tags,url:'http://www.gstatic.com/generate_204',interval:'5m'},
+      ...outs,{type:'direct',tag:'direct'},{type:'block',tag:'block'}],
+    route:{rules,final:split==='langsung'?'direct':'PILIH',auto_detect_interface:true},
+    experimental:{clash_api:{external_controller:'127.0.0.1:9090',external_ui:'ui',external_ui_download_url:'https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip',secret:''},cache_file:{enabled:true}}
+  };
+  return JSON.stringify(cfg,null,2)+(bad?'\n// Catatan: '+bad+' baris tidak terbaca\n':'');
+}
+function build(){
+  const lines=$('in').value.split(/\n+/).map(x=>x.trim()).filter(Boolean);
+  const proxies=[],names=[],seen={};let bad=0;
+  for(const line of lines){
+    try{const r=parse(line);if(!r)continue;
+      let n=r.name; if(seen[n]){seen[n]++;n=n+'-'+seen[n];r.yaml=r.yaml.replace(/^  - name: .*$/m,'  - name: '+q(n))}else seen[n]=1;
+      proxies.push(r.yaml);names.push(n);
+    }catch(e){bad++}
+  }
+  if(!proxies.length) throw new Error('Tidak ada link yang terbaca. Pastikan linknya vless://, vmess://, trojan://, atau ss://');
+  const split=$('split').value;
+  if($('format').value==='singbox'){
+    const cd=$('direct').value.split(/\n+/).map(x=>x.trim().replace(/^https?:\/\//,'').split('/')[0]).filter(Boolean);
+    const pd=$('proxy').value.split(/\n+/).map(x=>x.trim().replace(/^https?:\/\//,'').split('/')[0]).filter(Boolean);
+    const ap=$('apps').value.split(/\n+/).map(x=>x.trim()).filter(Boolean);
+    return buildSingbox(lines,split,cd,pd,ap);
+  }
+  const custom=$('direct').value.split(/\n+/).map(x=>x.trim().replace(/^https?:\/\//,'').split('/')[0]).filter(Boolean)
+    .map(d=>'  - DOMAIN-SUFFIX,'+d+',DIRECT');
+  const indo=['id','co.id','ac.id','go.id','sch.id','or.id','web.id','my.id','biz.id','desa.id','ponpes.id']
+    .map(d=>'  - DOMAIN-SUFFIX,'+d+',DIRECT');
+  const lokal=['dana.id','ovo.id','gopay.co.id','shopee.co.id','tokopedia.com','bukalapak.com','gojek.com','grab.com','bca.co.id','bri.co.id','mandiri.co.id','bni.co.id','seabank.co.id','xl.co.id','telkomsel.com','indosat.com','tri.co.id','axis.co.id']
+    .map(d=>'  - DOMAIN-SUFFIX,'+d+',DIRECT');
+  const priv=['  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve','  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve','  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve','  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve'];
+  const proxyD=$('proxy').value.split(/\n+/).map(x=>x.trim().replace(/^https?:\/\//,'').split('/')[0]).filter(Boolean)
+    .map(d=>'  - DOMAIN-SUFFIX,'+d+',PILIH');
+  const apps=$('apps').value.split(/\n+/).map(x=>x.trim()).filter(Boolean)
+    .map(a=>'  - PROCESS-NAME,'+a+',DIRECT');
+  const ads=['doubleclick.net','googlesyndication.com','googleadservices.com','adservice.google.com','ads.facebook.com','connect.facebook.net']
+    .map(d=>'  - DOMAIN-SUFFIX,'+d+',REJECT');
+  let rules;
+  if(split==='semua') rules=[...proxyD,...custom,...apps,...priv,'  - MATCH,PILIH'];
+  else if(split==='langsung') rules=[...proxyD,...custom,...apps,...priv,'  - MATCH,DIRECT'];
+  else if(split==='lengkap') rules=[...ads,...proxyD,...custom,...apps,...lokal,...indo,...priv,'  - MATCH,PILIH'];
+  else rules=[...proxyD,...custom,...apps,...lokal,...indo,...priv,'  - MATCH,PILIH'];
+  const list=names.map(n=>'      - '+q(n)).join('\n');
+  return [
+'# Config Clash Meta - dibuat di HP, web UI port 9090',
+'mixed-port: 7890','allow-lan: false','mode: rule','log-level: info','ipv6: false',
+'external-controller: 127.0.0.1:9090','secret: ""','external-ui: ui',
+'external-ui-url: "https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip"',
+'','proxies:',proxies.join('\n'),'','proxy-groups:',
+'  - name: "PILIH"','    type: select','    proxies:',list,'      - "DIRECT"',
+'  - name: "OTOMATIS"','    type: url-test','    url: "http://www.gstatic.com/generate_204"','    interval: 300','    proxies:',list,
+'','rules:',...rules,''].join('\n')+(bad?'\n# Catatan: '+bad+' baris tidak terbaca, dilewati.\n':'');
+}
+$('go').onclick=()=>{try{$('out').value=build();$('msg').textContent='Jadi. Unduh config.yaml lalu import ke Clash Meta.';$('msg').className='msg'}catch(e){$('msg').textContent=e.message;$('msg').className='msg err'}};
+$('dl').onclick=()=>{if(!$('out').value)$('go').click();if(!$('out').value)return;const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([$('out').value],{type:'text/yaml'}));a.download=$('format').value==='singbox'?'config.json':'config.yaml';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);$('msg').textContent='Terunduh, cek folder Download.';$('msg').className='msg'};
+$('cp').onclick=async()=>{if(!$('out').value)$('go').click();if(!$('out').value)return;try{await navigator.clipboard.writeText($('out').value);$('cp').textContent='Tersalin'}catch(e){$('out').select();document.execCommand('copy');$('cp').textContent='Tersalin'}setTimeout(()=>$('cp').textContent='Salin Config',2000)};
+</script></body></html>

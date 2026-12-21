@@ -1,16 +1,33 @@
 #!/bin/bash
 # ROODYZAIN Panel NoobzVPN - installer satu perintah
-# Pakai: bash install-panel.sh [password-panel]
+# Pakai: bash install-panel.sh [password-panel] [domain-panel]
+# Domain boleh juga lewat env RZ_DOMAIN; bila diisi, SlowDNS + konverter
+# disiapkan otomatis (kunci, config, unit, inbound sesudah Start
+# Installation lewat update pertama). Record NS Cloudflare tetap manual.
 set -e
 [ "$(id -u)" = "0" ] || { echo "Jalankan sebagai root"; exit 1; }
 PASS="${1:-}"
+DOMAIN="${2:-${RZ_DOMAIN:-}}"
 if [ -z "$PASS" ]; then
   PASS="zain$(head -c 3 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 fi
 URL="https://github.com/roodyzain7/noobzvpns/releases/download/v1.0.0-panel/noobzvpns-api.gz"
 SHA="831006e3900857e431089ee7fa38c75d6b579a8aae5db7597f8c30fa3b30bc42"
 export DEBIAN_FRONTEND=noninteractive
-command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl ca-certificates; }
+# python3 wajib (halaman pendamping, routing, setup SlowDNS) dan sslh
+# untuk SlowDNS SSH; jangan diam-diam dilewati bila gagal dipasang.
+need=""
+command -v curl >/dev/null || need="$need curl"
+command -v python3 >/dev/null || need="$need python3"
+command -v sslh >/dev/null || need="$need sslh"
+if [ -n "$need" ]; then
+  echo "Pasang paket:$need ca-certificates ..."
+  timeout 600 apt-get update -qq || { echo "ERROR: apt-get update gagal"; exit 1; }
+  timeout 600 apt-get install -y -qq $need ca-certificates \
+    || { echo "ERROR: gagal pasang paket:$need"; exit 1; }
+fi
+command -v python3 >/dev/null || { echo "ERROR: python3 tidak ada sesudah apt, berhenti"; exit 1; }
+command -v curl >/dev/null || { echo "ERROR: curl tidak ada sesudah apt, berhenti"; exit 1; }
 mkdir -p /etc/noobzvpns
 echo "Download panel..."
 curl -fsSL --max-time 300 -o /tmp/noobzvpns-api.gz "$URL"
@@ -42,15 +59,33 @@ LimitNOFILE=65535
 WantedBy=multi-user.target
 EOF
 [ -f /etc/noobzvpns/panel-version ] || echo "v1.0.0-panel" > /etc/noobzvpns/panel-version
-# Halaman pendamping SlowDNS + update otomatis (file dari master repo;
-# dilewati tanpa gagal bila belum ada di master)
+# Halaman pendamping SlowDNS + routing + setup + konverter + update
+# otomatis (file dari master repo). Gagal ambil = peringatan jelas,
+# bukan diam-diam sukses; update pertama di akhir install mencoba lagi.
 RAW="https://raw.githubusercontent.com/roodyzain7/noobzvpns/master"
 fetch() { curl -fsSL --max-time 60 -o "$2" "$RAW/$1" 2>/dev/null; }
 if fetch slowdns-output.py /tmp/slowdns-output.py && python3 -m py_compile /tmp/slowdns-output.py 2>/dev/null; then
   install -m 755 /tmp/slowdns-output.py /usr/local/bin/slowdns-output.py
   fetch slowdns-output.example.json /etc/noobzvpns/slowdns-output.example.json || true
   fetch slowdns-output.service /etc/systemd/system/slowdns-output.service || true
+else
+  echo "PERINGATAN: slowdns-output.py gagal diambil dari master"
 fi
+for f in apply-haproxy-routing.py setup-slowdns.py; do
+  if fetch "$f" "/tmp/$f" && python3 -m py_compile "/tmp/$f" 2>/dev/null; then
+    install -m 755 "/tmp/$f" "/usr/local/bin/$f"
+  else
+    echo "PERINGATAN: $f gagal diambil dari master, routing/setup SlowDNS belum lengkap"
+  fi
+  rm -f "/tmp/$f"
+done
+mkdir -p /usr/local/share/roodyzain
+if fetch konverter.html /tmp/konverter.html; then
+  install -m 644 /tmp/konverter.html /usr/local/share/roodyzain/konverter.html
+else
+  echo "PERINGATAN: konverter.html gagal diambil dari master"
+fi
+rm -f /tmp/konverter.html
 if fetch roodyzain-panel-update.sh /tmp/roodyzain-panel-update.sh && bash -n /tmp/roodyzain-panel-update.sh; then
   install -m 755 /tmp/roodyzain-panel-update.sh /usr/local/bin/roodyzain-panel-update.sh
   fetch roodyzain-panel-update.service /etc/systemd/system/roodyzain-panel-update.service || true
@@ -59,9 +94,9 @@ fi
 fetch install-panel.sh /usr/local/bin/install-panel.sh && chmod 755 /usr/local/bin/install-panel.sh || true
 # Binary SlowDNS gabungan ROODYZAIN (HC + 1FTunnel + DNSTT DeemXray, UDP 53).
 # Di repo dikemas gzip+base64 terpotong; rakit + verifikasi SHA-256 dulu.
-# Dilewati tanpa gagal bila belum ada di master. Service TIDAK diaktifkan
-# otomatis: domain nameserver + kunci per VPS harus diisi dulu
-# (contoh unit: slowdns-roodyzain.service.example).
+# Dilewati tanpa gagal bila belum ada di master. Bila domain diisi,
+# setup-slowdns.py membuat kunci + config + unit dan mengaktifkan
+# service; tanpa domain service belum diaktifkan.
 if fetch slowdns-roodyzain/slowdns-roodyzain.sha256 /tmp/slowdns-roodyzain.sha256; then
   ok=1
   : > /tmp/slowdns-roodyzain.gz.b64
@@ -85,16 +120,52 @@ systemctl enable noobzvpns-api >/dev/null 2>&1 || true
 systemctl restart noobzvpns-api
 [ -f /etc/systemd/system/slowdns-output.service ] && systemctl enable --now slowdns-output.service >/dev/null 2>&1 || true
 [ -f /etc/systemd/system/roodyzain-panel-update.timer ] && systemctl enable --now roodyzain-panel-update.timer >/dev/null 2>&1 || true
-sleep 2
 IP="$(curl -fsSL --max-time 10 https://api.ipify.org || hostname -I | awk '{print $1}')"
+# Domain belum diisi tapi terminal interaktif: tanya sekali (boleh kosong).
+if [ -z "$DOMAIN" ] && [ -t 0 ]; then
+  printf 'Domain panel (mis. noob.example.com, kosong = lewati SlowDNS otomatis): '
+  read -r DOMAIN || DOMAIN=""
+fi
+if [ -n "$DOMAIN" ] && [ -f /usr/local/bin/setup-slowdns.py ]; then
+  echo "Siapkan SlowDNS + konverter untuk $DOMAIN ..."
+  python3 /usr/local/bin/setup-slowdns.py --domain "$DOMAIN" --dns "$IP" \
+    || echo "PERINGATAN: setup-slowdns gagal, jalankan manual: python3 /usr/local/bin/setup-slowdns.py --domain $DOMAIN --dns $IP"
+fi
+# Update pertama langsung (bukan tunggu timer 6 jam): sinkron file master,
+# pasang routing SlowDNS+konverter, lengkapi inbound sesudah Start
+# Installation bila config Xray sudah ada.
+if [ -f /usr/local/bin/roodyzain-panel-update.sh ]; then
+  echo "Jalankan update pertama ..."
+  timeout 900 bash /usr/local/bin/roodyzain-panel-update.sh \
+    || echo "PERINGATAN: update pertama gagal, timer 6 jam akan mencoba lagi"
+fi
+# Verifikasi panel benar-benar bangun.
+code="000"
+for i in $(seq 1 15); do
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:3000/panel/ || echo 000)"
+  [ "$code" = "200" ] && break
+  sleep 2
+done
 echo ""
-echo "Panel ROODYZAIN terpasang."
+if [ "$code" = "200" ]; then
+  echo "Panel ROODYZAIN terpasang dan terverifikasi HTTP 200 (127.0.0.1:3000/panel/)."
+else
+  echo "ERROR: panel tidak bangun (HTTP $code di 127.0.0.1:3000/panel/)."
+  echo "Cek: systemctl status noobzvpns-api; journalctl -u noobzvpns-api -n 50"
+fi
 echo "Buka : http://$IP:3000/panel/"
 echo "Password: $PASS"
+echo "Kalau http://$IP:3000/panel/ tidak terbuka dari HP, port 3000 ketutup"
+echo "firewall: buka TCP 3000 di security group cloud (Tencent/AWS/dll),"
+echo "dan bila ufw aktif: ufw allow 3000/tcp. Sesudah Start Installation"
+echo "panel juga bisa dibuka lewat domain https."
 echo "Login lalu Start Installation untuk pasang HAProxy+Nginx+Xray+NoobzVPN."
-echo "Halaman SlowDNS: isi /etc/noobzvpns/slowdns-output.json (contoh: slowdns-output.example.json),"
-echo "lalu routing nginx /slowdns/ ke 127.0.0.1:3001 sesudah Start Installation (belum otomatis)."
-echo "SlowDNS gabungan: binary di /usr/local/bin/slowdns-roodyzain; isi domain+kunci"
-echo "di /etc/noobzvpns/slowdns-roodyzain.service.example lalu pasang sebagai service"
-echo "slowdns-roodyzain (delegasi NS slow/x1ft/dnstt ke VPS ini dulu)."
+echo "Sesudah Start Installation selesai, routing menu SlowDNS + konverter"
+echo "+ inbound SlowDNS dipasang otomatis oleh update pertama/timer 6 jam;"
+echo "biar langsung, jalankan: bash /usr/local/bin/roodyzain-panel-update.sh"
+if [ -z "$DOMAIN" ]; then
+  echo "SlowDNS otomatis belum disiapkan (domain kosong). Jalankan:"
+  echo "  python3 /usr/local/bin/setup-slowdns.py --domain DOMAIN_PANEL --dns $IP"
+fi
 echo "Update otomatis: timer roodyzain-panel-update cek release repo tiap 6 jam."
+[ "$code" = "200" ]

@@ -59,10 +59,34 @@ if ! sync_master slowdns-output.py /usr/local/bin/slowdns-output.py "python3 -m 
 fi
 sync_master roodyzain-panel-update.sh /usr/local/bin/roodyzain-panel-update.sh "bash -n"
 sync_master apply-haproxy-routing.py /usr/local/bin/apply-haproxy-routing.py "python3 -m py_compile"
-# Routing SlowDNS di dalam panel dipasang ulang tiap update, supaya
-# tidak hilang kalau panel menulis ulang haproxy.cfg.
+sync_master setup-slowdns.py /usr/local/bin/setup-slowdns.py "python3 -m py_compile"
+mkdir -p /usr/local/share/roodyzain
+sync_master konverter.html /usr/local/share/roodyzain/konverter.html "true"
+# Routing SlowDNS+konverter di dalam panel dipasang ulang tiap update,
+# supaya tidak hilang kalau panel menulis ulang haproxy.cfg.
 if [ -f /usr/local/bin/apply-haproxy-routing.py ]; then
   python3 /usr/local/bin/apply-haproxy-routing.py >>"$LOG" 2>&1 || log "apply-haproxy-routing gagal, routing lama dipertahankan"
+fi
+# Lengkapi SlowDNS + konverter tiap update (idempoten): inbound Xray,
+# kunci/config/unit bila belum ada, file+location konverter. Ini yang
+# membuat install fresh jadi lengkap sesudah Start Installation tanpa
+# pasang manual. Domain/IP dibaca dari slowdns-output.json.
+if [ -f /usr/local/bin/setup-slowdns.py ] && [ -f "$CONFIG" ]; then
+  read -r SETUP_HOST SETUP_DNS <<EOF
+$(python3 - "$CONFIG" <<'PYEOF'
+import json, sys
+try:
+    c = json.load(open(sys.argv[1]))
+except Exception:
+    c = {}
+print(c.get("host", ""), c.get("dns", ""))
+PYEOF
+)
+EOF
+  if [ -n "$SETUP_HOST" ]; then
+    python3 /usr/local/bin/setup-slowdns.py --domain "$SETUP_HOST" --dns "$SETUP_DNS" >>"$LOG" 2>&1 \
+      || log "setup-slowdns gagal, keadaan lama dipertahankan"
+  fi
 fi
 
 # --- binary SlowDNS gabungan ROODYZAIN dari master ---

@@ -3,19 +3,29 @@
 Install panel satu perintah di VPS fresh (root, x86_64):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/roodyzain7/noobzvpns/master/install-panel.sh -o /tmp/install-panel.sh && bash /tmp/install-panel.sh
+curl -fsSL https://raw.githubusercontent.com/roodyzain7/noobzvpns/master/install-panel.sh -o /tmp/install-panel.sh && bash /tmp/install-panel.sh "" panel.example.com
 ```
 
-Sesudah selesai, buka `http://IP-VPS:3000/panel/` dengan password yang ditampilkan, lalu tekan **Start Installation** untuk memasang HAProxy + Nginx + Xray + NoobzVPN. Kalau link port 3000 tidak bisa dibuka, buka dulu port **3000** di firewall/security group provider VPS.
+Argumen kedua = domain panel (boleh juga env `RZ_DOMAIN`; tanpa domain
+installer menanyakannya bila terminal interaktif). Installer memasang
+python3 + sslh, memverifikasi panel HTTP 200 di akhir, dan menjalankan
+update pertama langsung (bukan menunggu timer 6 jam).
+
+Sesudah selesai, buka `http://IP-VPS:3000/panel/` dengan password yang ditampilkan, lalu tekan **Start Installation** untuk memasang HAProxy + Nginx + Xray + NoobzVPN. Kalau link port 3000 tidak bisa dibuka, buka dulu port **3000** di firewall/security group provider VPS (dan `ufw allow 3000/tcp` bila ufw aktif). Sesudah Start Installation selesai, jalankan `bash /usr/local/bin/roodyzain-panel-update.sh` sekali (atau tunggu timer 6 jam) supaya routing menu SlowDNS + konverter `/konverter/` + inbound Xray SlowDNS terpasang otomatis.
 
 Installer sekalian memasang binary **SlowDNS ROODYZAIN** gabungan
 (HC + 1FTunnel + DNSTT DeemXray dalam satu binary UDP 53) ke
 `/usr/local/bin/slowdns-roodyzain`, dan update otomatis 6 jam ikut
 memperbaruinya dari repo ini. Source-nya di `slowdns-roodyzain/`
 (fork dnstt CC0), binary dikemas gzip+base64 terpotong dengan
-SHA-256. Service-nya belum aktif otomatis: delegasikan NS
-`slow.`/`x1ft-`/`dnstt.` ke VPS, buat kunci tiap jalur, lalu isi
-contoh unit `slowdns-roodyzain.service.example`. Detail:
+SHA-256. Bila domain diisi, `setup-slowdns.py` membuat kunci
+HC + 1FTunnel (tidak pernah menimpa kunci lama), config
+`slowdns-output.json`, unit `slowdns-roodyzain` + sslh
+127.0.0.1:2222, inbound Xray SlowDNS (1FTunnel WS 10090-10092, TCP
+10086-10088 + mux 10089, DNSTT 5353-5355) dan konverter
+`/konverter/`, semuanya idempoten dan diulang tiap update. Yang
+tetap manual: record NS Cloudflare (daftarnya dicetak installer),
+Start Installation di panel, dan sertifikat domain. Detail:
 [slowdns-roodyzain/README.md](slowdns-roodyzain/README.md).
 
 SlowDNS satu panel: sesudah login panel, menu **SlowDNS** muncul di
