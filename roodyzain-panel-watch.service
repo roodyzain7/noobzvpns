@@ -1,0 +1,8 @@
+[Unit]
+Description=ROODYZAIN watcher pasca Start Installation (sekali jalan)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/roodyzain-panel-watch.sh

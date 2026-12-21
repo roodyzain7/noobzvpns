@@ -9,8 +9,11 @@
 #      dari UDP 53 ke 127.0.0.1:5353), client disinkron dari akun ada.
 #      Backup + validasi config dulu, restart xray hanya bila berubah.
 #   2. kunci HC + 1FTunnel dibuat bila belum ada (tidak pernah ditimpa).
-#   3. /etc/noobzvpns/slowdns-output.json dibuat bila belum ada.
-#   4. unit slowdns-roodyzain + sslh 127.0.0.1:2222, enable + restart.
+#   3. /etc/noobzvpns/slowdns-output.json dibuat bila belum ada; bila
+#      domain diganti, host/NS/DNS di config ikut domain baru (kunci
+#      public yang sudah ada dipertahankan).
+#   4. unit slowdns-roodyzain + sslh 127.0.0.1:2222, enable + restart;
+#      unit ditulis ulang bila domainnya berubah (kunci tidak ditimpa).
 #   5. konverter /konverter/ (file + location nginx; routing HAProxy
 #      dipasang apply-haproxy-routing.py).
 # Record NS Cloudflare tetap manual; daftarnya dicetak di akhir.
@@ -220,19 +223,31 @@ def setup_slowdns_service(n, dns_ip):
     ft_key = ensure_key(os.path.join(keydir, "x1ft.key"))
     os.makedirs(NOOBZ_DIR, exist_ok=True)
     cfg_path = os.path.join(NOOBZ_DIR, "slowdns-output.json")
-    if not os.path.exists(cfg_path):
-        cfg = {"host": n["host"], "dns": dns_ip,
-               "hc_ns": n["hc_ns"], "hc_key": hc_key,
-               "ft_ns": n["ft_ns"], "ft_key": ft_key,
-               "dnstt_ns": n["dnstt_ns"]}
+    old = {}
+    if os.path.exists(cfg_path):
+        try:
+            old = json.load(open(cfg_path))
+        except Exception:
+            old = {}
+    cfg = {"host": n["host"],
+           "dns": dns_ip or old.get("dns", ""),
+           "hc_ns": n["hc_ns"], "hc_key": hc_key or old.get("hc_key", ""),
+           "ft_ns": n["ft_ns"], "ft_key": ft_key or old.get("ft_key", ""),
+           "dnstt_ns": n["dnstt_ns"]}
+    if cfg != old:
         with open(cfg_path, "w") as f:
             json.dump(cfg, f, indent=2)
             f.write("\n")
-        log("slowdns-output.json dibuat")
+        if old and old.get("host") and old.get("host") != n["host"]:
+            log("slowdns-output.json diperbarui, domain",
+                old.get("host"), "->", n["host"], "(kunci dipertahankan)")
+        else:
+            log("slowdns-output.json dibuat/dilengkapi")
     else:
-        log("slowdns-output.json sudah ada, tidak ditimpa")
+        log("slowdns-output.json sudah sesuai domain", n["host"])
     unit_path = os.path.join(SYSTEMD_DIR, "slowdns-roodyzain.service")
-    if not os.path.exists(unit_path):
+    unit_changed = False
+    if True:
         unit = """[Unit]
 Description=SlowDNS ROODYZAIN (HC + 1FTunnel + DNSTT DeemXray, UDP 53)
 After=network-online.target xray.service sslh.service
@@ -249,12 +264,19 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 """ % (SLOWDNS_BIN, keydir, n["hc_ns"], keydir, n["ft_ns"], keydir,
        n["dnstt_ns"], n["dnstt_vmess_ns"], n["dnstt_trojan_ns"], n["ns1ft"])
-        os.makedirs(SYSTEMD_DIR, exist_ok=True)
-        with open(unit_path, "w") as f:
-            f.write(unit)
-        log("unit slowdns-roodyzain.service dibuat")
-    else:
-        log("unit slowdns-roodyzain.service sudah ada, tidak ditimpa")
+        cur_unit = open(unit_path).read() if os.path.exists(unit_path) else ""
+        if cur_unit != unit:
+            os.makedirs(SYSTEMD_DIR, exist_ok=True)
+            if cur_unit:
+                shutil.copy2(unit_path, unit_path + ".bak-"
+                             + time.strftime("%Y%m%d-%H%M%S"))
+            with open(unit_path, "w") as f:
+                f.write(unit)
+            unit_changed = True
+            log("unit slowdns-roodyzain.service ditulis untuk domain",
+                n["host"], "(kunci tidak ditimpa)")
+        else:
+            log("unit slowdns-roodyzain.service sudah sesuai domain", n["host"])
     # sslh: SSH -> 22, selain itu -> mux SlowDNS 10089
     if (os.path.exists(SSLH_DEFAULT) or shutil.which("sslh")
             or os.path.isdir(os.path.dirname(SSLH_DEFAULT))):
@@ -272,6 +294,8 @@ WantedBy=multi-user.target
         log("sslh belum terpasang, lewati (apt-get install -y sslh)")
     systemctl("daemon-reload")
     systemctl("enable", "--now", "slowdns-roodyzain.service")
+    if unit_changed:
+        systemctl("restart", "slowdns-roodyzain.service")
     systemctl("restart", "slowdns-output.service")
 
 # ---------- 5. konverter ----------

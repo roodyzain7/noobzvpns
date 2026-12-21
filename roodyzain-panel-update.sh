@@ -7,23 +7,99 @@
 set -u
 REPO="roodyzain7/noobzvpns"
 RAW="https://raw.githubusercontent.com/$REPO/master"
-BIN="/etc/noobzvpns/noobzvpns-api"
-VERSION_FILE="/etc/noobzvpns/panel-version"
-CONFIG="/etc/noobzvpns/slowdns-output.json"
-LOG="/var/log/roodyzain-panel-update.log"
+NOOBZ_DIR="${RZ_NOOBZ_DIR:-/etc/noobzvpns}"
+BIN="$NOOBZ_DIR/noobzvpns-api"
+VERSION_FILE="$NOOBZ_DIR/panel-version"
+CONFIG="$NOOBZ_DIR/slowdns-output.json"
+NGINX_CONF="${RZ_NGINX_CONF:-/etc/nginx/conf.d/xray.conf}"
+LOG="${RZ_UPDATE_LOG:-/var/log/roodyzain-panel-update.log}"
+FAIL=0
+# Domain panel dicari berurutan: env RZ_DOMAIN, file panel-domain
+# (ditulis installer), slowdns-output.json, panel-access.json hasil
+# Start Installation, lalu server_name nginx. Dipakai supaya SlowDNS
+# tetap ter-setup otomatis walau installer dijalankan tanpa domain.
+detect_domain() {
+  python3 - "$NOOBZ_DIR" "$NGINX_CONF" <<'PYEOF'
+import json, os, re, sys
+noobz, nginx = sys.argv[1], sys.argv[2]
+def clean(v):
+    v = (v or "").strip().lower().rstrip(".")
+    return v if "." in v and v not in ("localhost",) and "_" not in v else ""
+d = clean(os.environ.get("RZ_DOMAIN", ""))
+if d:
+    print(d); raise SystemExit
+try:
+    d = clean(open(os.path.join(noobz, "panel-domain")).read())
+except Exception:
+    d = ""
+if d:
+    print(d); raise SystemExit
+for name in ("slowdns-output.json", "panel-access.json"):
+    try:
+        c = json.load(open(os.path.join(noobz, name)))
+    except Exception:
+        continue
+    def walk(o):
+        if isinstance(o, dict):
+            for k in ("host", "domain", "panelDomain", "panel_domain"):
+                v = clean(o.get(k) if isinstance(o.get(k), str) else "")
+                if v:
+                    return v
+            for v in o.values():
+                r = walk(v)
+                if r:
+                    return r
+        elif isinstance(o, list):
+            for v in o:
+                r = walk(v)
+                if r:
+                    return r
+        return ""
+    d = walk(c)
+    if d:
+        print(d); raise SystemExit
+try:
+    s = open(nginx).read()
+except Exception:
+    s = ""
+for m in re.finditer(r"server_name\s+([^;]+);", s):
+    for tok in m.group(1).split():
+        d = clean(tok)
+        if d:
+            print(d); raise SystemExit
+print("")
+PYEOF
+}
+if [ "${1:-}" = "--detect-domain" ]; then
+  detect_domain
+  exit 0
+fi
 exec 9>/tmp/roodyzain-panel-update.lock
 flock -n 9 || { echo "update lain sedang jalan, lewati"; exit 0; }
 log() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 
 # --- sinkron file master (install-panel.sh, halaman pendamping, script ini) ---
+# Kode kembali: 0 = sama, 1 = diperbarui, 2 = GAGAL (file wajib).
 sync_master() { # $1=nama file di repo $2=tujuan $3=perintah cek sintaks
-  curl -fsSL --max-time 60 -o "$TMP/$1" "$RAW/$1" 2>/dev/null || { log "$1: tidak ada di master, lewati"; return 0; }
+  curl -fsSL --max-time 60 -o "$TMP/$1" "$RAW/$1" 2>/dev/null \
+    || { log "ERROR: $1 gagal diambil dari master"; return 2; }
   cmp -s "$TMP/$1" "$2" && return 0
-  $3 "$TMP/$1" >/dev/null 2>&1 || { log "$1: cek sintaks gagal, lewati"; return 0; }
+  $3 "$TMP/$1" >/dev/null 2>&1 \
+    || { log "ERROR: $1 cek sintaks gagal, file lama dipertahankan"; return 2; }
   [ -f "$2" ] && cp -a "$2" "$2.bak-update"
-  install -m 755 "$TMP/$1" "$2.new" && mv "$2.new" "$2" && log "$1 diperbarui dari master"
+  install -m 755 "$TMP/$1" "$2.new" && mv "$2.new" "$2" \
+    || { log "ERROR: $1 gagal dipasang ke $2"; return 2; }
+  log "$1 diperbarui dari master"
   return 1
+}
+# sync wajib: kegagalan dicatat ke FAIL (update berakhir error keras +
+# ringkasan belum lengkap), bukan peringatan yang tetap dianggap sukses.
+must_sync() {
+  sync_master "$@"
+  rc=$?
+  [ "$rc" = 2 ] && FAIL=1
+  return $rc
 }
 
 # Bila config halaman pendamping belum ada tapi file lama masih hardcode
@@ -52,41 +128,56 @@ if cfg["host"]:
 PYEOF
 }
 
-sync_master install-panel.sh /usr/local/bin/install-panel.sh "bash -n"
+must_sync install-panel.sh /usr/local/bin/install-panel.sh "bash -n"
 migrate_config
-if ! sync_master slowdns-output.py /usr/local/bin/slowdns-output.py "python3 -m py_compile"; then
-  systemctl try-restart slowdns-output.service 2>/dev/null || true
-fi
-sync_master roodyzain-panel-update.sh /usr/local/bin/roodyzain-panel-update.sh "bash -n"
-sync_master apply-haproxy-routing.py /usr/local/bin/apply-haproxy-routing.py "python3 -m py_compile"
-sync_master setup-slowdns.py /usr/local/bin/setup-slowdns.py "python3 -m py_compile"
+must_sync slowdns-output.py /usr/local/bin/slowdns-output.py "python3 -m py_compile"
+[ "$?" = 1 ] && systemctl try-restart slowdns-output.service 2>/dev/null || true
+must_sync roodyzain-panel-update.sh /usr/local/bin/roodyzain-panel-update.sh "bash -n"
+must_sync roodyzain-panel-watch.sh /usr/local/bin/roodyzain-panel-watch.sh "bash -n"
+must_sync apply-haproxy-routing.py /usr/local/bin/apply-haproxy-routing.py "python3 -m py_compile"
+must_sync setup-slowdns.py /usr/local/bin/setup-slowdns.py "python3 -m py_compile"
 mkdir -p /usr/local/share/roodyzain
-sync_master konverter.html /usr/local/share/roodyzain/konverter.html "true"
+must_sync konverter.html /usr/local/share/roodyzain/konverter.html "true"
 # Routing SlowDNS+konverter di dalam panel dipasang ulang tiap update,
 # supaya tidak hilang kalau panel menulis ulang haproxy.cfg.
 if [ -f /usr/local/bin/apply-haproxy-routing.py ]; then
-  python3 /usr/local/bin/apply-haproxy-routing.py >>"$LOG" 2>&1 || log "apply-haproxy-routing gagal, routing lama dipertahankan"
+  python3 /usr/local/bin/apply-haproxy-routing.py >>"$LOG" 2>&1 \
+    || { log "ERROR: apply-haproxy-routing gagal, routing lama dipertahankan"; FAIL=1; }
+else
+  log "ERROR: apply-haproxy-routing.py tidak ada, routing belum lengkap"; FAIL=1
 fi
 # Lengkapi SlowDNS + konverter tiap update (idempoten): inbound Xray,
-# kunci/config/unit bila belum ada, file+location konverter. Ini yang
-# membuat install fresh jadi lengkap sesudah Start Installation tanpa
-# pasang manual. Domain/IP dibaca dari slowdns-output.json.
-if [ -f /usr/local/bin/setup-slowdns.py ] && [ -f "$CONFIG" ]; then
-  read -r SETUP_HOST SETUP_DNS <<EOF
-$(python3 - "$CONFIG" <<'PYEOF'
+# kunci/config/unit, file+location konverter. Ini yang membuat install
+# fresh jadi lengkap sesudah Start Installation tanpa pasang manual.
+# Domain dicari otomatis (installer/panel/nginx), jadi installer tanpa
+# domain pun SlowDNS-nya ter-setup begitu Start Installation selesai.
+SETUP_HOST="$(detect_domain)"
+SETUP_DNS=""
+if [ -f "$CONFIG" ]; then
+  SETUP_DNS="$(python3 - "$CONFIG" <<'PYEOF'
 import json, sys
 try:
-    c = json.load(open(sys.argv[1]))
+    print(json.load(open(sys.argv[1])).get("dns", ""))
 except Exception:
-    c = {}
-print(c.get("host", ""), c.get("dns", ""))
+    print("")
 PYEOF
-)
-EOF
-  if [ -n "$SETUP_HOST" ]; then
-    python3 /usr/local/bin/setup-slowdns.py --domain "$SETUP_HOST" --dns "$SETUP_DNS" >>"$LOG" 2>&1 \
-      || log "setup-slowdns gagal, keadaan lama dipertahankan"
+)"
+fi
+[ -n "$SETUP_DNS" ] || SETUP_DNS="$(curl -fsSL --max-time 10 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')"
+if [ -n "$SETUP_HOST" ] && [ -f /usr/local/bin/setup-slowdns.py ]; then
+  echo "$SETUP_HOST" > "$NOOBZ_DIR/panel-domain" 2>/dev/null || true
+  python3 /usr/local/bin/setup-slowdns.py --domain "$SETUP_HOST" --dns "$SETUP_DNS" >>"$LOG" 2>&1 \
+    || { log "ERROR: setup-slowdns gagal, keadaan lama dipertahankan"; FAIL=1; }
+elif [ -z "$SETUP_HOST" ]; then
+  log "PERINGATAN: domain panel tidak ditemukan (installer/panel/nginx kosong), SlowDNS otomatis belum disiapkan. Jalankan: python3 /usr/local/bin/setup-slowdns.py --domain DOMAIN_PANEL --dns $SETUP_DNS"
+  # Sebelum Start Installation ini belum kegagalan: watcher akan
+  # mengambil domain dari panel begitu instalasi selesai. Sesudah
+  # Start Installation tapi domain tetap kosong = belum lengkap.
+  if [ -f /etc/haproxy/haproxy.cfg ] && [ -f /usr/local/etc/xray/config.json ]; then
+    FAIL=1
   fi
+else
+  log "ERROR: setup-slowdns.py tidak ada, SlowDNS belum lengkap"; FAIL=1
 fi
 
 # --- binary SlowDNS gabungan ROODYZAIN dari master ---
@@ -97,10 +188,10 @@ fi
 sync_slowdns_binary() {
   local dst=/usr/local/bin/slowdns-roodyzain want have ok=1 p
   curl -fsSL --max-time 60 -o "$TMP/slowdns.sha256" "$RAW/slowdns-roodyzain/slowdns-roodyzain.sha256" 2>/dev/null \
-    || { log "slowdns-roodyzain: tidak ada di master, lewati"; return 0; }
+    || { log "ERROR: slowdns-roodyzain tidak ada di master"; return 2; }
   want="$(awk '{print $1}' "$TMP/slowdns.sha256")"
   have="$(sha256sum "$dst" 2>/dev/null | awk '{print $1}')"
-  [ -n "$want" ] || { log "slowdns-roodyzain: SHA repo kosong, lewati"; return 0; }
+  [ -n "$want" ] || { log "ERROR: slowdns-roodyzain SHA repo kosong"; return 2; }
   [ "$want" = "$have" ] && return 0
   : > "$TMP/slowdns.gz.b64"
   for p in 1 2 3 4; do
@@ -108,13 +199,13 @@ sync_slowdns_binary() {
     cat "$TMP/slowdns.part$p" >> "$TMP/slowdns.gz.b64" 2>/dev/null || ok=0
   done
   if [ "$ok" != 1 ] || ! base64 -d "$TMP/slowdns.gz.b64" 2>/dev/null | gzip -dc > "$TMP/slowdns-roodyzain" 2>/dev/null; then
-    log "slowdns-roodyzain: download/rakit gagal, lewati"; return 0
+    log "ERROR: slowdns-roodyzain download/rakit gagal"; return 2
   fi
   echo "$want  $TMP/slowdns-roodyzain" | sha256sum -c - >/dev/null 2>&1 \
-    || { log "slowdns-roodyzain: SHA-256 tidak cocok, batal"; return 0; }
+    || { log "ERROR: slowdns-roodyzain SHA-256 tidak cocok, batal"; return 2; }
   [ -f "$dst" ] && cp -a "$dst" "$dst.bak-update"
   install -m 755 "$TMP/slowdns-roodyzain" "$dst.new" && mv "$dst.new" "$dst" \
-    || { log "slowdns-roodyzain: pasang gagal"; return 0; }
+    || { log "ERROR: slowdns-roodyzain pasang gagal"; return 2; }
   log "slowdns-roodyzain diperbarui dari master ($want)"
   if [ -f /etc/systemd/system/slowdns-roodyzain.service ]; then
     if systemctl restart slowdns-roodyzain.service 2>/dev/null \
@@ -127,7 +218,7 @@ sync_slowdns_binary() {
     fi
   fi
 }
-sync_slowdns_binary
+sync_slowdns_binary || FAIL=1
 
 # --- core Xray (xray.bin, cocok DeemXray versi update) dari master ---
 # Dikemas gzip+base64 terpotong 8 bagian di xray-core/; hanya diganti
@@ -138,10 +229,10 @@ sync_slowdns_binary
 sync_xray_core() {
   local dst=/usr/local/bin/xray cfg="" want have ok=1 p
   curl -fsSL --max-time 60 -o "$TMP/xray.sha256" "$RAW/xray-core/xray.sha256" 2>/dev/null \
-    || { log "xray-core: tidak ada di master, lewati"; return 0; }
+    || { log "ERROR: xray-core tidak ada di master"; return 2; }
   want="$(awk '{print $1}' "$TMP/xray.sha256")"
   have="$(sha256sum "$dst" 2>/dev/null | awk '{print $1}')"
-  [ -n "$want" ] || { log "xray-core: SHA repo kosong, lewati"; return 0; }
+  [ -n "$want" ] || { log "ERROR: xray-core SHA repo kosong"; return 2; }
   [ "$want" = "$have" ] && { log "xray-core: sudah sama dengan repo, lewati"; return 0; }
   : > "$TMP/xray.gz.b64"
   for p in 1 2 3 4 5 6 7 8; do
@@ -149,20 +240,20 @@ sync_xray_core() {
     cat "$TMP/xray.part$p" >> "$TMP/xray.gz.b64" 2>/dev/null || ok=0
   done
   if [ "$ok" != 1 ] || ! base64 -d "$TMP/xray.gz.b64" 2>/dev/null | gzip -dc > "$TMP/xray" 2>/dev/null; then
-    log "xray-core: download/rakit gagal, lewati"; return 0
+    log "ERROR: xray-core download/rakit gagal"; return 2
   fi
   echo "$want  $TMP/xray" | sha256sum -c - >/dev/null 2>&1 \
-    || { log "xray-core: SHA-256 tidak cocok, batal"; return 0; }
+    || { log "ERROR: xray-core SHA-256 tidak cocok, batal"; return 2; }
   chmod 755 "$TMP/xray"
   for c in /usr/local/etc/xray/config.json /etc/xray/config.json; do
     [ -f "$c" ] && { cfg="$c"; break; }
   done
   if [ -n "$cfg" ] && ! "$TMP/xray" run -test -config "$cfg" >/dev/null 2>&1; then
-    log "xray-core: tes config $cfg gagal, batal, binary lama dipertahankan"; return 0
+    log "ERROR: xray-core tes config $cfg gagal, batal, binary lama dipertahankan"; return 2
   fi
   [ -f "$dst" ] && cp -a "$dst" "$dst.bak-update"
   install -m 755 "$TMP/xray" "$dst.new" && mv "$dst.new" "$dst" \
-    || { log "xray-core: pasang gagal"; return 0; }
+    || { log "ERROR: xray-core pasang gagal"; return 2; }
   log "xray-core diperbarui dari master ($want)"
   if systemctl cat xray.service >/dev/null 2>&1; then
     if systemctl restart xray.service 2>/dev/null \
@@ -175,22 +266,37 @@ sync_xray_core() {
     fi
   fi
 }
-sync_xray_core
+sync_xray_core || FAIL=1
 # unit systemd ikut disinkron supaya timer/service tidak tertinggal versi lama
 unit_changed=0
-sync_master roodyzain-panel-update.service /etc/systemd/system/roodyzain-panel-update.service "true" || unit_changed=1
-sync_master roodyzain-panel-update.timer /etc/systemd/system/roodyzain-panel-update.timer "true" || unit_changed=1
-sync_master slowdns-output.service /etc/systemd/system/slowdns-output.service "true" || unit_changed=1
+for unit in roodyzain-panel-update.service roodyzain-panel-update.timer \
+            roodyzain-panel-watch.service roodyzain-panel-watch.timer \
+            slowdns-output.service; do
+  must_sync "$unit" "/etc/systemd/system/$unit" "true"
+  [ "$?" = 1 ] && unit_changed=1
+done
 if [ "$unit_changed" = 1 ]; then
   systemctl daemon-reload
   systemctl enable --now roodyzain-panel-update.timer >/dev/null 2>&1 || true
+  # Watcher pasca-Start-Installation hanya dihidupkan bila belum pernah
+  # selesai, supaya install fresh berikutnya tidak menunggu 6 jam.
+  [ -f "$NOOBZ_DIR/.post-install-done" ] \
+    || systemctl enable --now roodyzain-panel-watch.timer >/dev/null 2>&1 || true
   log "unit systemd diperbarui + daemon-reload"
 fi
+
+finish() {
+  if [ "$FAIL" = 1 ]; then
+    log "RINGKASAN: update BELUM LENGKAP, ada file wajib yang gagal (lihat ERROR/PERINGATAN di atas). Panel lama tetap jalan; perbaiki lalu jalankan lagi: bash /usr/local/bin/roodyzain-panel-update.sh"
+    exit 1
+  fi
+  exit 0
+}
 
 # --- binary panel dari release terbaru ---
 curl -fsSL --max-time 60 -H "Accept: application/vnd.github+json" \
   -o "$TMP/release.json" "https://api.github.com/repos/$REPO/releases/latest" \
-  || { log "gagal cek release GitHub"; exit 0; }
+  || { log "gagal cek release GitHub"; finish; }
 read -r TAG URL DIGEST <<EOF
 $(python3 - "$TMP/release.json" <<'PYEOF'
 import json, sys
@@ -203,15 +309,15 @@ PYEOF
 EOF
 INSTALLED="$(cat "$VERSION_FILE" 2>/dev/null || echo -)"
 log "terpasang=$INSTALLED terbaru=${TAG:-?}"
-[ -n "$TAG" ] && [ -n "$URL" ] || { log "release/asset tidak ditemukan"; exit 0; }
-[ "$TAG" = "$INSTALLED" ] && { log "sudah versi terbaru"; exit 0; }
-[ -n "$DIGEST" ] || { log "digest SHA-256 tidak ada di release, batal demi aman"; exit 0; }
+[ -n "$TAG" ] && [ -n "$URL" ] || { log "release/asset tidak ditemukan"; finish; }
+[ "$TAG" = "$INSTALLED" ] && { log "sudah versi terbaru"; finish; }
+[ -n "$DIGEST" ] || { log "digest SHA-256 tidak ada di release, batal demi aman"; finish; }
 
 log "download $TAG ..."
-curl -fsSL --max-time 300 -o "$TMP/noobzvpns-api.gz" "$URL" || { log "download gagal"; exit 0; }
+curl -fsSL --max-time 300 -o "$TMP/noobzvpns-api.gz" "$URL" || { log "download gagal"; finish; }
 echo "$DIGEST  $TMP/noobzvpns-api.gz" | sha256sum -c - >/dev/null \
-  || { log "SHA-256 tidak cocok, batal"; exit 0; }
-gzip -dc "$TMP/noobzvpns-api.gz" > "$TMP/noobzvpns-api" || { log "gzip gagal"; exit 0; }
+  || { log "SHA-256 tidak cocok, batal"; finish; }
+gzip -dc "$TMP/noobzvpns-api.gz" > "$TMP/noobzvpns-api" || { log "gzip gagal"; finish; }
 chmod 755 "$TMP/noobzvpns-api"
 cp -a "$BIN" "$BIN.bak-update"
 install -m 755 "$TMP/noobzvpns-api" "$BIN.new" && mv "$BIN.new" "$BIN"
@@ -225,7 +331,8 @@ if [ "${code:-000}" != "200" ]; then
   log "panel tidak bangun (HTTP ${code:-000}), rollback ke binary lama"
   install -m 755 "$BIN.bak-update" "$BIN.new" && mv "$BIN.new" "$BIN"
   systemctl restart noobzvpns-api
-  exit 0
+  FAIL=1; finish
 fi
 echo "$TAG" > "$VERSION_FILE"
 log "update ke $TAG sukses, panel HTTP 200"
+finish
