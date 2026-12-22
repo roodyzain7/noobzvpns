@@ -14,6 +14,36 @@ CONFIG="$NOOBZ_DIR/slowdns-output.json"
 NGINX_CONF="${RZ_NGINX_CONF:-/etc/nginx/conf.d/xray.conf}"
 LOG="${RZ_UPDATE_LOG:-/var/log/roodyzain-panel-update.log}"
 FAIL=0
+
+# Buffer UDP SlowDNS/DNSTT cap 416KB: rmem/wmem 212992, kernel
+# menggandakan jadi ss rb/tb 425984. Buffer 4MB terasa berat di HP
+# (bufferbloat, tes Saitama 22 Des 2026). File zz-* diproses
+# terakhir di /etc/sysctl.d/ supaya menang dari file lain.
+apply_udp_buffer_cap() { # restart socket UDP bila cap baru berlaku
+  local before
+  before="$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)"
+  local dir="${RZ_SYSCTL_DIR:-/etc/sysctl.d}" f tmp
+  f="$dir/zz-roodyzain-udp-buffer.conf"
+  tmp="$(mktemp)"
+  cat > "$tmp" <<'EOF'
+# Buffer UDP SlowDNS/DNSTT cap 212992 -> ss rb/tb 425984 (416KB).
+net.core.rmem_max=212992
+net.core.wmem_max=212992
+net.core.rmem_default=212992
+net.core.wmem_default=212992
+EOF
+  if [ -f "$f" ] && cmp -s "$tmp" "$f"; then rm -f "$tmp"; return 0; fi
+  mkdir -p "$dir" && install -m 644 "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+  rm -f "$tmp"
+  [ "$dir" = "/etc/sysctl.d" ] || return 0
+  sysctl --system >/dev/null 2>&1 || true
+  if [ "$before" != "212992" ]; then
+    # Socket lama masih buffer besar; restart supaya cap 416KB kena.
+    systemctl is-active --quiet slowdns-roodyzain 2>/dev/null && systemctl restart slowdns-roodyzain 2>/dev/null || true
+    systemctl is-active --quiet xray 2>/dev/null && systemctl restart xray 2>/dev/null || true
+    log "cap buffer UDP 416KB dipasang, SlowDNS/Xray direstart"
+  fi
+}
 # Domain panel dicari berurutan: env RZ_DOMAIN, file panel-domain
 # (ditulis installer), slowdns-output.json, panel-access.json hasil
 # Start Installation, lalu server_name nginx. Dipakai supaya SlowDNS
@@ -218,6 +248,7 @@ sync_slowdns_binary() {
     fi
   fi
 }
+apply_udp_buffer_cap || FAIL=1
 sync_slowdns_binary || FAIL=1
 
 # --- core Xray (xray.bin, cocok DeemXray versi update) dari master ---

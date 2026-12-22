@@ -35,6 +35,28 @@ if command -v ss >/dev/null; then
   echo "Pastikan firewall/security group provider membuka: 80/tcp 443/tcp 53/udp 8443/tcp 8880/tcp, dan 3000/tcp untuk login panel pertama."
 fi
 FAILURES=""
+
+# Buffer UDP SlowDNS/DNSTT cap 416KB: rmem/wmem 212992, kernel
+# menggandakan jadi ss rb/tb 425984. Buffer 4MB terasa berat di HP
+# (bufferbloat, tes Saitama 22 Des 2026). File zz-* diproses
+# terakhir di /etc/sysctl.d/ supaya menang dari file lain.
+apply_udp_buffer_cap() {
+  local dir="${RZ_SYSCTL_DIR:-/etc/sysctl.d}" f tmp
+  f="$dir/zz-roodyzain-udp-buffer.conf"
+  tmp="$(mktemp)"
+  cat > "$tmp" <<'EOF'
+# Buffer UDP SlowDNS/DNSTT cap 212992 -> ss rb/tb 425984 (416KB).
+net.core.rmem_max=212992
+net.core.wmem_max=212992
+net.core.rmem_default=212992
+net.core.wmem_default=212992
+EOF
+  if [ -f "$f" ] && cmp -s "$tmp" "$f"; then rm -f "$tmp"; return 0; fi
+  mkdir -p "$dir" && install -m 644 "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+  rm -f "$tmp"
+  [ "$dir" = "/etc/sysctl.d" ] || return 0
+  sysctl --system >/dev/null 2>&1 || true
+}
 PASS="${1:-}"
 DOMAIN="${2:-${RZ_DOMAIN:-}}"
 if [ -z "$PASS" ]; then
@@ -217,6 +239,7 @@ systemctl daemon-reload
 systemctl enable noobzvpns-api >/dev/null 2>&1 || true
 systemctl restart noobzvpns-api
 [ -f /etc/systemd/system/slowdns-output.service ] && systemctl enable --now slowdns-output.service >/dev/null 2>&1 || true
+apply_udp_buffer_cap || { echo "ERROR: cap buffer UDP 416KB gagal ditulis"; FAILURES="$FAILURES udp-buffer-cap"; }
 [ -f /etc/systemd/system/roodyzain-panel-update.timer ] && systemctl enable --now roodyzain-panel-update.timer >/dev/null 2>&1 || true
 # Watcher sekali jalan: begitu Start Installation selesai, update
 # dijalankan otomatis (routing/inbound/konverter/core/SlowDNS).
