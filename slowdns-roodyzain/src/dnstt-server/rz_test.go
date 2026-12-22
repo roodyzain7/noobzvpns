@@ -133,3 +133,83 @@ func TestDupCoalesce(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// The duplicate cache must stay bounded no matter how many unique
+// queries arrive (23 Dec 2026 RAM leak).
+func TestDupCacheCap(t *testing.T) {
+	dupCache.Lock()
+	saved := dupCache.m
+	dupCache.m = make(map[string]*dupEntry)
+	dupCache.Unlock()
+	defer func() {
+		dupCache.Lock()
+		dupCache.m = saved
+		dupCache.Unlock()
+	}()
+	real := &fakePacketConn{}
+	var mu sync.Mutex
+	addr := &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 1111}
+	for i := 0; i < dupCacheMax+5000; i++ {
+		key := string(rune(i)) + "/10/x.dnstt.example"
+		if dupCheck(real, &mu, key, addr) {
+			t.Fatalf("unique query %d reported duplicate", i)
+		}
+	}
+	dupCache.Lock()
+	n := len(dupCache.m)
+	dupCache.Unlock()
+	if n > dupCacheMax {
+		t.Fatalf("dup cache grew to %d, cap %d", n, dupCacheMax)
+	}
+}
+
+type fakeFwdConn struct{ closed bool }
+
+func (f *fakeFwdConn) Read(p []byte) (int, error)        { return 0, net.ErrClosed }
+func (f *fakeFwdConn) Write(p []byte) (int, error)       { return len(p), nil }
+func (f *fakeFwdConn) Close() error                      { f.closed = true; return nil }
+func (f *fakeFwdConn) SetReadDeadline(t time.Time) error { return nil }
+
+// Forward sessions must stay bounded with oldest-first eviction,
+// however many distinct resolver source addresses appear.
+func TestFwdSessionsCap(t *testing.T) {
+	oldDial := fwdDial
+	fwdDial = func(target string) (fwdConn, error) { return &fakeFwdConn{}, nil }
+	defer func() { fwdDial = oldDial }()
+	fwdSessions.Lock()
+	saved := fwdSessions.m
+	fwdSessions.m = make(map[string]*fwdSession)
+	fwdSessions.Unlock()
+	defer func() {
+		fwdSessions.Lock()
+		fwdSessions.m = saved
+		fwdSessions.Unlock()
+	}()
+
+	now := time.Now()
+	var firstEvicted []fwdConn
+	for i := 0; i < fwdSessionsMax+100; i++ {
+		key := net.JoinHostPort("192.0.2.1", string(rune(10000+i))) + "->127.0.0.1:5353"
+		fwdSessions.Lock()
+		_, created, evicted, err := fwdGet(key, "127.0.0.1:5353", now.Add(time.Duration(i)*time.Second))
+		fwdSessions.Unlock()
+		if err != nil || !created {
+			t.Fatalf("session %d: created=%v err=%v", i, created, err)
+		}
+		if i == fwdSessionsMax {
+			firstEvicted = evicted
+		}
+		for _, c := range evicted {
+			c.Close()
+		}
+	}
+	fwdSessions.Lock()
+	n := len(fwdSessions.m)
+	fwdSessions.Unlock()
+	if n > fwdSessionsMax {
+		t.Fatalf("fwd sessions grew to %d, cap %d", n, fwdSessionsMax)
+	}
+	if len(firstEvicted) != 1 {
+		t.Fatalf("expected 1 eviction at cap, got %d", len(firstEvicted))
+	}
+}

@@ -216,14 +216,43 @@ func (c *rzConn) SetWriteDeadline(t time.Time) error { return nil }
 type dupEntry struct {
 	resp    []byte
 	waiters []net.Addr
+	created time.Time
 	expiry  time.Time
 	done    bool
 }
+
+// dupCacheMax is a hard cap on cached duplicate queries. Without it
+// the cache grew with the unique-query rate (every KCP segment and
+// DNSTT poll is a unique qname) and, together with a timer per
+// entry, held hundreds of MB on a busy server. When full, new
+// queries are simply not cached and are handled normally.
+const dupCacheMax = 8192
 
 var dupCache = struct {
 	sync.Mutex
 	m map[string]*dupEntry
 }{m: make(map[string]*dupEntry)}
+
+var dupSweepOnce sync.Once
+
+// dupSweepLoop forgets expired entries: completed ones after their
+// replay window, incomplete ones (upstream never answered) after
+// 10 s so a later retry is handled again instead of being
+// swallowed as a duplicate forever.
+func dupSweepLoop() {
+	for {
+		time.Sleep(5 * time.Second)
+		now := time.Now()
+		dupCache.Lock()
+		for k, e := range dupCache.m {
+			if (e.done && now.After(e.expiry)) ||
+				(!e.done && now.Sub(e.created) > 10*time.Second) {
+				delete(dupCache.m, k)
+			}
+		}
+		dupCache.Unlock()
+	}
+}
 
 func dupKey(msg *dns.Message) string {
 	if len(msg.Question) != 1 {
@@ -239,34 +268,22 @@ func dupCheck(real net.PacketConn, mu *sync.Mutex, key string, addr net.Addr) bo
 	if key == "" {
 		return false
 	}
+	dupSweepOnce.Do(func() { go dupSweepLoop() })
 	dupCache.Lock()
 	defer dupCache.Unlock()
 	now := time.Now()
-	if len(dupCache.m) > 20000 {
-		for k, e := range dupCache.m {
-			if e.done && now.After(e.expiry) {
-				delete(dupCache.m, k)
-			}
-		}
-	}
 	e, ok := dupCache.m[key]
 	if ok && e.done && now.After(e.expiry) {
 		delete(dupCache.m, key)
 		ok = false
 	}
 	if !ok {
-		dupCache.m[key] = &dupEntry{expiry: now.Add(30 * time.Second)}
-		// If no response ever completes this entry (e.g. the Xray
-		// DNSTT upstream drops the query), forget it after a while
-		// so a later retry is forwarded/handled again instead of
-		// being swallowed as a duplicate forever.
-		time.AfterFunc(10*time.Second, func() {
-			dupCache.Lock()
-			if cur, ok := dupCache.m[key]; ok && !cur.done {
-				delete(dupCache.m, key)
-			}
-			dupCache.Unlock()
-		})
+		if len(dupCache.m) >= dupCacheMax {
+			// Cache full: handle this query normally without
+			// caching it, rather than growing without bound.
+			return false
+		}
+		dupCache.m[key] = &dupEntry{created: now, expiry: now.Add(30 * time.Second)}
 		return false
 	}
 	if e.done {
@@ -380,18 +397,103 @@ func demuxLoop(real net.PacketConn, handlers []*rzHandler, mu *sync.Mutex) error
 			forwardUDP(real, mu, best.forward, buf, addr)
 			continue
 		}
+		// Queue an exact-size copy: retaining the 4096-byte read
+		// buffer per queued packet wastes memory when queues fill.
+		pkt := make([]byte, n)
+		copy(pkt, buf)
 		select {
-		case best.queue <- rzPacket{buf, addr}:
+		case best.queue <- rzPacket{pkt, addr}:
 		default:
 			log.Printf("%s: queue full, dropping query", best.name)
 		}
 	}
 }
 
+// Forward sessions are capped and short-lived. Operator resolvers
+// rotate their source port per query, so a session per client
+// address is usually used once; with a 64 KB read buffer and a
+// 180 s idle timeout, thousands of one-shot sessions accumulated
+// to over 1 GB RSS in two hours on noob (23 Dec 2026). Now: small
+// buffer (DNSTT responses are at most ~1232 bytes), 60 s idle,
+// and a hard cap with oldest-first eviction. An evicted session
+// only loses a late response; the client retries with a new query.
+const (
+	fwdSessionsMax = 1024
+	fwdIdleTimeout = 60 * time.Second
+	fwdRespBufSize = 4096
+)
+
+type fwdConn interface {
+	Read([]byte) (int, error)
+	Write([]byte) (int, error)
+	Close() error
+	SetReadDeadline(time.Time) error
+}
+
+type fwdSession struct {
+	conn     fwdConn
+	lastUsed time.Time
+}
+
 var fwdSessions = struct {
 	sync.Mutex
-	m map[string]*net.UDPConn
-}{m: make(map[string]*net.UDPConn)}
+	m map[string]*fwdSession
+}{m: make(map[string]*fwdSession)}
+
+// fwdDial opens a UDP session to the forward target. It is a
+// variable so tests can substitute fake connections.
+var fwdDial = func(target string) (fwdConn, error) {
+	ua, err := net.ResolveUDPAddr("udp", target)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := net.DialUDP("udp", nil, ua)
+	if err != nil {
+		return nil, err
+	}
+	// Kernel buffers stay generous (capped by rmem_max/wmem_max,
+	// 416 KB live) so DNSTT responses from Xray are not dropped in
+	// bursts; kernel memory is not process RSS.
+	conn.SetReadBuffer(2 << 20)
+	conn.SetWriteBuffer(2 << 20)
+	return conn, nil
+}
+
+// fwdGet returns the session for key, creating it if needed and
+// evicting the least recently used sessions beyond the cap.
+// Caller must hold fwdSessions.Lock; evicted connections are
+// returned so the caller can close them after unlocking.
+func fwdGet(key, target string, now time.Time) (*fwdSession, bool, []fwdConn, error) {
+	if sess, ok := fwdSessions.m[key]; ok {
+		sess.lastUsed = now
+		return sess, false, nil, nil
+	}
+	conn, err := fwdDial(target)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	sess := &fwdSession{conn: conn, lastUsed: now}
+	fwdSessions.m[key] = sess
+	var evicted []fwdConn
+	for len(fwdSessions.m) > fwdSessionsMax {
+		oldestKey := ""
+		var oldest *fwdSession
+		for k, s := range fwdSessions.m {
+			if k == key {
+				continue
+			}
+			if oldest == nil || s.lastUsed.Before(oldest.lastUsed) {
+				oldestKey, oldest = k, s
+			}
+		}
+		if oldest == nil {
+			break
+		}
+		delete(fwdSessions.m, oldestKey)
+		evicted = append(evicted, oldest.conn)
+	}
+	return sess, true, evicted, nil
+}
 
 // forwardUDP relays DNSTT Xray packets through a persistent UDP
 // session per client address, like the old forwarder, instead of a
@@ -399,38 +501,32 @@ var fwdSessions = struct {
 func forwardUDP(real net.PacketConn, mu *sync.Mutex, target string, buf []byte, addr net.Addr) {
 	key := addr.String() + "->" + target
 	fwdSessions.Lock()
-	conn, ok := fwdSessions.m[key]
-	if !ok {
-		ua, err := net.ResolveUDPAddr("udp", target)
-		if err != nil {
-			fwdSessions.Unlock()
-			return
-		}
-		conn, err = net.DialUDP("udp", nil, ua)
-		if err != nil {
-			fwdSessions.Unlock()
-			return
-		}
-		// ROODYZAIN: 4 MB kernel buffers (set 2 MB, Linux doubles it;
-		// see main.go) so DNSTT responses from Xray are not dropped
-		// in bursts, matching the 233 dnstt socket.
-		conn.SetReadBuffer(2 << 20)
-		conn.SetWriteBuffer(2 << 20)
-		fwdSessions.m[key] = conn
-		go func(conn *net.UDPConn, addr net.Addr, key string) {
-			resp := make([]byte, 65535)
+	sess, created, evicted, err := fwdGet(key, target, time.Now())
+	fwdSessions.Unlock()
+	for _, c := range evicted {
+		c.Close()
+	}
+	if err != nil {
+		return
+	}
+	if created {
+		go func(sess *fwdSession, addr net.Addr, key string) {
+			resp := make([]byte, fwdRespBufSize)
 			for {
-				conn.SetReadDeadline(time.Now().Add(180 * time.Second))
-				n, err := conn.Read(resp)
+				sess.conn.SetReadDeadline(time.Now().Add(fwdIdleTimeout))
+				n, err := sess.conn.Read(resp)
 				if err != nil {
 					fwdSessions.Lock()
-					if fwdSessions.m[key] == conn {
+					if fwdSessions.m[key] == sess {
 						delete(fwdSessions.m, key)
 					}
 					fwdSessions.Unlock()
-					conn.Close()
+					sess.conn.Close()
 					return
 				}
+				fwdSessions.Lock()
+				sess.lastUsed = time.Now()
+				fwdSessions.Unlock()
 				capture("out", addr, resp[:n])
 				mu.Lock()
 				real.WriteTo(resp[:n], addr)
@@ -439,10 +535,9 @@ func forwardUDP(real net.PacketConn, mu *sync.Mutex, target string, buf []byte, 
 				// copies of this query get the identical response.
 				dupComplete(real, mu, resp[:n])
 			}
-		}(conn, addr, key)
+		}(sess, addr, key)
 	}
-	fwdSessions.Unlock()
-	conn.Write(buf)
+	sess.conn.Write(buf)
 }
 
 // routeUpstream picks the TCP upstream for a stream. With xray routes

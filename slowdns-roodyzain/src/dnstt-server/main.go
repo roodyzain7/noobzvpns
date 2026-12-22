@@ -50,6 +50,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -246,9 +247,15 @@ func handleStream(stream *smux.Stream, upstream string, routes map[string]string
 
 // acceptStreams wraps a KCP session in a Noise channel and an smux.Session,
 // then awaits smux streams. It passes each stream to handleStream.
-func acceptStreams(conn *kcp.UDPSession, privkey []byte, upstream string, routes map[string]string) error {
-	// Put a Noise channel on top of the KCP conn.
-	rw, err := noise.NewServer(conn, privkey)
+func acceptStreams(conn *kcp.UDPSession, privkey []byte, upstream string, routes map[string]string, acceptClientPayload bool) error {
+	// Put a Noise channel on top of the KCP conn. HC handlers accept
+	// the app's extra authentication payload in the first handshake
+	// message; 1FTunnel keeps the strict upstream behaviour.
+	newServer := noise.NewServer
+	if acceptClientPayload {
+		newServer = noise.NewServerAcceptClientPayload
+	}
+	rw, err := newServer(conn, privkey)
 	if err != nil {
 		return err
 	}
@@ -289,7 +296,7 @@ func acceptStreams(conn *kcp.UDPSession, privkey []byte, upstream string, routes
 
 // acceptSessions listens for incoming KCP connections and passes them to
 // acceptStreams.
-func acceptSessions(ln *kcp.Listener, privkey []byte, mtu int, upstream string, routes map[string]string) error {
+func acceptSessions(ln *kcp.Listener, privkey []byte, mtu int, upstream string, routes map[string]string, acceptClientPayload bool) error {
 	for {
 		conn, err := ln.AcceptKCP()
 		if err != nil {
@@ -319,7 +326,7 @@ func acceptSessions(ln *kcp.Listener, privkey []byte, mtu int, upstream string, 
 				log.Printf("end session %08x", conn.GetConv())
 				conn.Close()
 			}()
-			err := acceptStreams(conn, privkey, upstream, routes)
+			err := acceptStreams(conn, privkey, upstream, routes, acceptClientPayload)
 			if err != nil && !errors.Is(err, io.ErrClosedPipe) {
 				log.Printf("session %08x acceptStreams: %v", conn.GetConv(), err)
 			}
@@ -916,7 +923,7 @@ func run(h *rzHandler, dnsConn net.PacketConn) error {
 
 	go func() {
 		defer done()
-		err := acceptSessions(ln, h.privkey, mtu, h.upstream, h.routes)
+		err := acceptSessions(ln, h.privkey, mtu, h.upstream, h.routes, h.mode != "1f")
 		if err != nil {
 			log.Printf("acceptSessions: %v", err)
 		}
@@ -995,6 +1002,13 @@ func (s *stringList) Set(v string) error {
 }
 
 func main() {
+	// Soft memory limit: on a 1-2 GB VPS this process must never
+	// again balloon past 1 GB RSS (23 Dec 2026). The runtime GCs
+	// harder and returns heap to the OS near the limit. An
+	// explicit GOMEMLIMIT in the environment wins.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(256 << 20)
+	}
 	var genKey bool
 	var privkeyFilename, privkeyString, pubkeyFilename, udpAddr string
 	var recordType string
