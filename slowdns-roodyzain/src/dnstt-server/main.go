@@ -248,9 +248,10 @@ func handleStream(stream *smux.Stream, upstream string, routes map[string]string
 // acceptStreams wraps a KCP session in a Noise channel and an smux.Session,
 // then awaits smux streams. It passes each stream to handleStream.
 func acceptStreams(conn *kcp.UDPSession, privkey []byte, upstream string, routes map[string]string, acceptClientPayload bool) error {
-	// Put a Noise channel on top of the KCP conn. HC handlers accept
-	// the app's extra authentication payload in the first handshake
-	// message; 1FTunnel keeps the strict upstream behaviour.
+	// Put a Noise channel on top of the KCP conn. HC and 1FTunnel
+	// (0.7.26/XQ) clients send an extra payload in the first
+	// handshake message; accept it instead of rejecting the session
+	// as upstream dnstt does ("unexpected client payload").
 	newServer := noise.NewServer
 	if acceptClientPayload {
 		newServer = noise.NewServerAcceptClientPayload
@@ -923,7 +924,7 @@ func run(h *rzHandler, dnsConn net.PacketConn) error {
 
 	go func() {
 		defer done()
-		err := acceptSessions(ln, h.privkey, mtu, h.upstream, h.routes, h.mode != "1f")
+		err := acceptSessions(ln, h.privkey, mtu, h.upstream, h.routes, true)
 		if err != nil {
 			log.Printf("acceptSessions: %v", err)
 		}
