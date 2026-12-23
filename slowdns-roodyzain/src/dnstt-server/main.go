@@ -377,7 +377,14 @@ func nextPacket(r *bytes.Reader) ([]byte, error) {
 // the returned dns.Message is nil, it means that there should be no response to
 // this query. If the returned dns.Message has an Rcode() of dns.RcodeNoError,
 // the message is a candidate for for carrying downstream data in a TXT record.
-func responseFor(query *dns.Message, domain dns.Name, mode string) (*dns.Message, []byte) {
+// responseFor also returns the requester's advertised UDP payload
+// size (EDNS class, 512 when absent). Responses must never exceed
+// it: a recursive resolver that did not advertise EDNS drops or
+// truncates larger answers, which blackholes downstream data and
+// makes the tunnel feel dead until the client reconnects
+// (23 Dec 2026, noob: sessions stalled minutes after connect as
+// the adaptive response size grew past 512).
+func responseFor(query *dns.Message, domain dns.Name, mode string) (*dns.Message, []byte, int) {
 	resp := &dns.Message{
 		ID:       query.ID,
 		Flags:    0x8000, // QR = 1, RCODE = no error
@@ -386,7 +393,7 @@ func responseFor(query *dns.Message, domain dns.Name, mode string) (*dns.Message
 
 	if query.Flags&0x8000 != 0 {
 		// QR != 0, this is not a query. Don't even send a response.
-		return nil, nil
+		return nil, nil, 512
 	}
 
 	// Check for EDNS(0) support. Include our own OPT RR only if we receive
@@ -407,7 +414,7 @@ func responseFor(query *dns.Message, domain dns.Name, mode string) (*dns.Message
 			// received, a FORMERR (RCODE=1) MUST be returned."
 			resp.Flags |= dns.RcodeFormatError
 			log.Printf("FORMERR: more than one OPT RR")
-			return resp, nil
+			return resp, nil, payloadSize
 		}
 		resp.Additional = append(resp.Additional, dns.RR{
 			Name:  dns.Name{},
@@ -427,7 +434,7 @@ func responseFor(query *dns.Message, domain dns.Name, mode string) (*dns.Message
 			resp.Flags |= dns.ExtendedRcodeBadVers & 0xf
 			additional.TTL = (dns.ExtendedRcodeBadVers >> 4) << 24
 			log.Printf("BADVERS: EDNS version %d != 0", version)
-			return resp, nil
+			return resp, nil, payloadSize
 		}
 
 		payloadSize = int(rr.Class)
@@ -444,7 +451,7 @@ func responseFor(query *dns.Message, domain dns.Name, mode string) (*dns.Message
 	if len(query.Question) != 1 {
 		resp.Flags |= dns.RcodeFormatError
 		log.Printf("FORMERR: too few or too many questions (%d)", len(query.Question))
-		return resp, nil
+		return resp, nil, payloadSize
 	}
 	question := query.Question[0]
 	// Check the name to see if it ends in our chosen domain, and extract
@@ -456,7 +463,7 @@ func responseFor(query *dns.Message, domain dns.Name, mode string) (*dns.Message
 		// Not a name we are authoritative for.
 		resp.Flags |= dns.RcodeNameError
 		log.Printf("NXDOMAIN: not authoritative for %s", question.Name)
-		return resp, nil
+		return resp, nil, payloadSize
 	}
 	resp.Flags |= 0x0400 // AA = 1
 
@@ -464,7 +471,7 @@ func responseFor(query *dns.Message, domain dns.Name, mode string) (*dns.Message
 		// We don't support OPCODE != QUERY.
 		resp.Flags |= dns.RcodeNotImplemented
 		log.Printf("NOTIMPL: unrecognized OPCODE %d", query.Opcode())
-		return resp, nil
+		return resp, nil, payloadSize
 	}
 
 	if !modeQTypes(mode)[question.Type] {
@@ -474,7 +481,7 @@ func responseFor(query *dns.Message, domain dns.Name, mode string) (*dns.Message
 		// suspect this is related to QNAME minimization, but I'm not
 		// sure. https://tools.ietf.org/html/rfc7816
 		// log.Printf("NXDOMAIN: QTYPE %d != TXT", question.Type)
-		return resp, nil
+		return resp, nil, payloadSize
 	}
 
 	encoded := bytes.ToUpper(bytes.Join(prefix, nil))
@@ -484,16 +491,15 @@ func responseFor(query *dns.Message, domain dns.Name, mode string) (*dns.Message
 		// Base32 error, make like the name doesn't exist.
 		resp.Flags |= dns.RcodeNameError
 		log.Printf("NXDOMAIN: base32 decoding: %v", err)
-		return resp, nil
+		return resp, nil, payloadSize
 	}
 	payload = payload[:n]
 
 	// ROODYZAIN: do not require EDNS. Real HC/1FTunnel clients often
 	// query without EDNS (reference log: "edns 0 mtu 209"); sendLoop
-	// caps responses adaptively starting at 512 bytes.
-	_ = payloadSize
-
-	return resp, payload
+	// caps each response at the advertised size (512 without EDNS)
+	// and grows adaptively only within that cap.
+	return resp, payload, payloadSize
 }
 
 // record represents a DNS message appropriate for a response to a previously
@@ -505,6 +511,9 @@ type record struct {
 	Resp     *dns.Message
 	Addr     net.Addr
 	ClientID turbotunnel.ClientID
+	// PayloadSize is the requester's advertised UDP payload size
+	// (EDNS class, 512 when absent); the response must fit in it.
+	PayloadSize int
 }
 
 // rzClientState tracks adaptive downstream response size per client.
@@ -570,10 +579,18 @@ func (c *rzClients) noteUna(id turbotunnel.ClientID, p []byte) {
 	if int32(una-st.lastUna) > 0 {
 		st.lastUna = una
 		st.lastProgress = time.Now()
+		// Only a data-bearing response counts as size proof, and
+		// growth is gradual: una advancing can be ACKing segments
+		// from an earlier, smaller response, so proof can be
+		// optimistic. The stall decay in sendLoop is what keeps a
+		// falsely proven size from blackholing the session for
+		// good (23 Dec 2026: proven only ever grew, so once the
+		// size passed what the resolver path delivers, downstream
+		// died until the client reconnected with a fresh ID).
 		if st.lastSent > st.proven {
 			st.proven = st.lastSent
 		}
-		allowed := st.proven + 128
+		allowed := st.proven + 64
 		if allowed < 512 {
 			allowed = 512
 		}
@@ -582,6 +599,36 @@ func (c *rzClients) noteUna(id turbotunnel.ClientID, p []byte) {
 		}
 		st.allowed = allowed
 	}
+}
+
+// decayOnStall shrinks the adaptive response size when ACKs stop
+// advancing: the path is not delivering responses this large.
+// Halving both allowed and proven (floor 512) instead of falling
+// back to a possibly false proven size means repeated stalls
+// always shrink back to the size that worked at session start,
+// instead of blackholing downstream until the client reconnects.
+// Caller must hold clients.mu. Reports whether it decayed.
+func decayOnStall(st *rzClientState, now time.Time) bool {
+	if st.allowed <= 512 || now.Sub(st.lastProgress) <= 3*time.Second {
+		return false
+	}
+	st.allowed /= 2
+	if st.allowed < 512 {
+		st.allowed = 512
+	}
+	st.proven = st.allowed
+	st.lastSent = 0
+	st.lastProgress = now
+	return true
+}
+
+// capAllowed never exceeds what the requester advertised (512
+// without EDNS), whatever the adaptive state says.
+func capAllowed(allowed, payloadSize int) int {
+	if payloadSize >= 512 && allowed > payloadSize {
+		return payloadSize
+	}
+	return allowed
 }
 
 var encodedCache sync.Map // int -> int
@@ -614,7 +661,7 @@ func recvLoop(domain dns.Name, mode string, dnsConn net.PacketConn, ttConn *turb
 			continue
 		}
 
-		resp, payload := responseFor(&query, domain, mode)
+		resp, payload, payloadSize := responseFor(&query, domain, mode)
 		// Extract the ClientID from the payload.
 		var clientID turbotunnel.ClientID
 		n = copy(clientID[:], payload)
@@ -641,8 +688,11 @@ func recvLoop(domain dns.Name, mode string, dnsConn net.PacketConn, ttConn *turb
 		}
 		// If a response is called for, pass it to sendLoop via the channel.
 		if resp != nil {
+			if payloadSize < 512 {
+				payloadSize = 512
+			}
 			select {
-			case ch <- &record{resp, addr, clientID}:
+			case ch <- &record{resp, addr, clientID, payloadSize}:
 			default:
 			}
 		}
@@ -667,6 +717,7 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 			}
 		}
 
+		payloadLen := 0
 		if rec.Resp.Rcode() == dns.RcodeNoError && len(rec.Resp.Question) == 1 {
 			// If it's a non-error response, we can fill the Answer
 			// section with downstream packets.
@@ -676,17 +727,12 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 			var payload bytes.Buffer
 			st := clients.get(rec.ClientID)
 			clients.mu.Lock()
-			if st.allowed > 512 && time.Since(st.lastProgress) > 3*time.Second {
-				// No ACK progress at this size: fall back.
-				if st.proven >= 512 {
-					st.allowed = st.proven
-				} else {
-					st.allowed = 512
-				}
-				st.lastProgress = time.Now()
+			if decayOnStall(st, time.Now()) {
+				log.Printf("client %x: no ACK progress, response size decayed to %d", rec.ClientID[:4], st.allowed)
 			}
 			allowed := st.allowed
 			clients.mu.Unlock()
+			allowed = capAllowed(allowed, rec.PayloadSize)
 			limit := payloadLimit(rec.Resp.Question[0].Type, maxEncodedFor(allowed))
 			// We loop and bundle as many packets from OutgoingQueue
 			// into the response as will fit. Any packet that would
@@ -757,6 +803,7 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 				<-timer.C
 			}
 
+			payloadLen = payload.Len()
 			rec.Resp.Answer = encodeAnswer(rec.Resp.Question[0].Name, rec.Resp.Question[0].Type, rec.Resp.Question[0].Class, mode, payload.Bytes())
 		}
 
@@ -765,17 +812,41 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 			log.Printf("resp WireFormat: %v", err)
 			continue
 		}
-		// Truncate if necessary.
-		// https://tools.ietf.org/html/rfc1035#section-4.1.1
+		// Never send a response larger than the requester
+		// advertised, and never truncate one into corruption
+		// (a cut TXT record is discarded whole by the client,
+		// silently losing every bundled segment). If the bundle
+		// overflowed the cap, answer empty instead: the query is
+		// answered, the client keeps polling, and KCP retransmits
+		// the dropped segments into a later, smaller response.
+		capSize := maxUDPPayload
+		if rec.PayloadSize >= 512 && rec.PayloadSize < capSize {
+			capSize = rec.PayloadSize
+		}
+		dataBearing := payloadLen > 0
+		if len(buf) > capSize && len(rec.Resp.Question) == 1 {
+			log.Printf("response of %d bytes exceeds cap %d, answering empty", len(buf), capSize)
+			q := rec.Resp.Question[0]
+			rec.Resp.Answer = encodeAnswer(q.Name, q.Type, q.Class, mode, nil)
+			buf, err = rec.Resp.WireFormat()
+			if err != nil {
+				log.Printf("resp WireFormat: %v", err)
+				continue
+			}
+			dataBearing = false
+		}
 		if len(buf) > maxUDPPayload {
-			log.Printf("truncating response of %d bytes to max of %d", len(buf), maxUDPPayload)
 			buf = buf[:maxUDPPayload]
 			buf[2] |= 0x02 // TC = 1
+			dataBearing = false
 		}
 
 		// Now we actually send the message as a UDP packet.
 		_, err = dnsConn.WriteTo(buf, rec.Addr)
-		if err == nil && len(rec.Resp.Question) == 1 {
+		if err == nil && dataBearing {
+			// Only data-bearing responses are size proof; an
+			// empty answer being ACKed proves nothing about
+			// large-response delivery.
 			st := clients.get(rec.ClientID)
 			clients.mu.Lock()
 			st.lastSent = len(buf)
@@ -850,7 +921,7 @@ func computeMaxEncodedPayload(limit int) int {
 			},
 		},
 	}
-	resp, _ := responseFor(query, dns.Name([][]byte{}), "1f")
+	resp, _, _ := responseFor(query, dns.Name([][]byte{}), "1f")
 	// As in sendLoop.
 	resp.Answer = []dns.RR{
 		{

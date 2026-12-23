@@ -237,8 +237,11 @@ var dupSweepOnce sync.Once
 
 // dupSweepLoop forgets expired entries: completed ones after their
 // replay window, incomplete ones (upstream never answered) after
-// 10 s so a later retry is handled again instead of being
-// swallowed as a duplicate forever.
+// 4 s so a later retry is handled again instead of being
+// swallowed as a duplicate. Windows stay short: resolver copies
+// arrive within a second or two, while a long replay window can
+// answer a reused ID+qname poll with a stale response and starve
+// downstream delivery for its whole duration.
 func dupSweepLoop() {
 	for {
 		time.Sleep(5 * time.Second)
@@ -246,7 +249,7 @@ func dupSweepLoop() {
 		dupCache.Lock()
 		for k, e := range dupCache.m {
 			if (e.done && now.After(e.expiry)) ||
-				(!e.done && now.Sub(e.created) > 10*time.Second) {
+				(!e.done && now.Sub(e.created) > 4*time.Second) {
 				delete(dupCache.m, k)
 			}
 		}
@@ -321,7 +324,7 @@ func dupComplete(real net.PacketConn, mu *sync.Mutex, buf []byte) {
 	}
 	e.done = true
 	e.resp = append([]byte(nil), buf...)
-	e.expiry = time.Now().Add(15 * time.Second)
+	e.expiry = time.Now().Add(4 * time.Second)
 	waiters := e.waiters
 	e.waiters = nil
 	dupCache.Unlock()

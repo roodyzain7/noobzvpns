@@ -213,3 +213,52 @@ func TestFwdSessionsCap(t *testing.T) {
 		t.Fatalf("expected 1 eviction at cap, got %d", len(firstEvicted))
 	}
 }
+
+// A falsely proven large response size must decay back to 512 on
+// repeated stalls, never lock the session into a blackhole.
+func TestDecayOnStall(t *testing.T) {
+	now := time.Now()
+	st := &rzClientState{allowed: 1232, proven: 1232, lastSent: 1232, lastProgress: now.Add(-time.Second)}
+	if decayOnStall(st, now) {
+		t.Fatal("no decay while ACKs are progressing")
+	}
+	st.lastProgress = now.Add(-4 * time.Second)
+	if !decayOnStall(st, now) || st.allowed != 616 || st.proven != 616 {
+		t.Fatalf("first decay: allowed=%d proven=%d", st.allowed, st.proven)
+	}
+	st.lastProgress = now.Add(-4 * time.Second)
+	if !decayOnStall(st, now) || st.allowed != 512 || st.proven != 512 {
+		t.Fatalf("second decay must floor at 512: allowed=%d proven=%d", st.allowed, st.proven)
+	}
+	st.lastProgress = now.Add(-time.Minute)
+	if decayOnStall(st, now) {
+		t.Fatal("no decay below 512")
+	}
+}
+
+func TestCapAllowedEDNS(t *testing.T) {
+	if got := capAllowed(1232, 512); got != 512 {
+		t.Fatalf("no-EDNS cap: got %d want 512", got)
+	}
+	if got := capAllowed(1232, 4096); got != 1232 {
+		t.Fatalf("large EDNS: got %d want 1232", got)
+	}
+	if got := capAllowed(512, 1232); got != 512 {
+		t.Fatalf("adaptive below EDNS: got %d want 512", got)
+	}
+}
+
+// responseFor reports the advertised payload size: 512 without
+// EDNS, the EDNS class with it.
+func TestResponseForPayloadSize(t *testing.T) {
+	domain, _ := dns.ParseName("x1ft.example")
+	name, _ := dns.ParseName("aaaa.x1ft.example")
+	q := &dns.Message{ID: 1, Question: []dns.Question{{Name: name, Type: rrTXT, Class: 1}}}
+	if _, _, ps := responseFor(q, domain, "1f"); ps != 512 {
+		t.Fatalf("without EDNS: got %d want 512", ps)
+	}
+	q.Additional = []dns.RR{{Name: dns.Name{}, Type: dns.RRTypeOPT, Class: 1232}}
+	if _, _, ps := responseFor(q, domain, "1f"); ps != 1232 {
+		t.Fatalf("with EDNS: got %d want 1232", ps)
+	}
+}
