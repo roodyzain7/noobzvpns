@@ -590,7 +590,7 @@ func (c *rzClients) noteUna(id turbotunnel.ClientID, p []byte) {
 		if st.lastSent > st.proven {
 			st.proven = st.lastSent
 		}
-		allowed := st.proven + 64
+		allowed := st.proven + 192
 		if allowed < 512 {
 			allowed = 512
 		}
@@ -603,16 +603,20 @@ func (c *rzClients) noteUna(id turbotunnel.ClientID, p []byte) {
 
 // decayOnStall shrinks the adaptive response size when ACKs stop
 // advancing: the path is not delivering responses this large.
-// Halving both allowed and proven (floor 512) instead of falling
-// back to a possibly false proven size means repeated stalls
-// always shrink back to the size that worked at session start,
-// instead of blackholing downstream until the client reconnects.
+// Shrinking both allowed and proven to 3/4 (floor 512) instead of
+// falling back to a possibly false proven size means repeated
+// stalls always shrink back to the size that worked at session
+// start, instead of blackholing downstream until the client
+// reconnects. 3/4 rather than halving (24 Dec 2026): a brief ACK
+// stall during a download (resolver rate limiting) halved the
+// size to 512 and regrowth was slow, so downloads felt throttled
+// while scrolling stayed fine.
 // Caller must hold clients.mu. Reports whether it decayed.
 func decayOnStall(st *rzClientState, now time.Time) bool {
-	if st.allowed <= 512 || now.Sub(st.lastProgress) <= 3*time.Second {
+	if st.allowed <= 512 || now.Sub(st.lastProgress) <= 4*time.Second {
 		return false
 	}
-	st.allowed /= 2
+	st.allowed = st.allowed * 3 / 4
 	if st.allowed < 512 {
 		st.allowed = 512
 	}
