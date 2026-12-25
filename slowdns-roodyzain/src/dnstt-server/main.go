@@ -308,6 +308,7 @@ func acceptSessions(ln *kcp.Listener, privkey []byte, mtu int, upstream string, 
 			return err
 		}
 		log.Printf("begin session %08x", conn.GetConv())
+		sessionStart := time.Now()
 		// Permit coalescing the payloads of consecutive sends.
 		conn.SetStreamMode(true)
 		// Disable the dynamic congestion window (limit only by the
@@ -324,7 +325,7 @@ func acceptSessions(ln *kcp.Listener, privkey []byte, mtu int, upstream string, 
 		}
 		go func() {
 			defer func() {
-				log.Printf("end session %08x", conn.GetConv())
+				log.Printf("end session %08x after %s", conn.GetConv(), time.Since(sessionStart).Round(time.Second))
 				conn.Close()
 			}()
 			err := acceptStreams(conn, privkey, upstream, routes, acceptClientPayload)
@@ -528,6 +529,24 @@ type rzClientState struct {
 	unaInit      bool
 	lastProgress time.Time
 	lastSeen     time.Time
+	// proofs records data-bearing responses by the highest KCP
+	// segment number they carried. A response size is only proven
+	// when una advances past that segment; crediting the most
+	// recent such response (not the largest) means a small
+	// retransmit that unblocks una cannot falsely prove an
+	// earlier large response that the resolver dropped. The old
+	// rule (proven = lastSent on any una advance) let ping ACKs
+	// re-prove 1232 after every decay, so allowed oscillated
+	// 924<->1232 forever: ping jalan, internet mati (journal
+	// 233/noob 25 Dec 2026).
+	proofs []proofEntry
+	// stalls counts consecutive ACK stalls; probation caps
+	// regrowth for a while after a decay so one small ACK
+	// cannot undo it.
+	stalls         int
+	lastDecay      time.Time
+	probationCap   int
+	probationUntil time.Time
 	// pending holds bundled packets trimmed off a response that
 	// overflowed the size cap; they go first into the next
 	// response instead of being dropped for KCP to retransmit
@@ -564,8 +583,47 @@ func (c *rzClients) get(id turbotunnel.ClientID) *rzClientState {
 	return st
 }
 
-// noteUna records KCP una from an upstream packet; advancing una
-// proves the last sent response size reached the client.
+type proofEntry struct {
+	maxSn uint32
+	size  int
+}
+
+// recordSent notes a data-bearing response of the given wire size
+// carrying bundle packets, for later size proof via una.
+func (c *rzClients) recordSent(id turbotunnel.ClientID, bundle [][]byte, size int) {
+	var maxSn uint32
+	found := false
+	for _, p := range bundle {
+		// KCP header: conv4 cmd1 frg1 wnd2 ts4 sn4 una4 len4.
+		// Only PUSH (81) carries data segments.
+		if len(p) < 24 || p[4] != 81 {
+			continue
+		}
+		sn := binary.LittleEndian.Uint32(p[12:16])
+		if !found || int32(sn-maxSn) > 0 {
+			maxSn = sn
+		}
+		found = true
+	}
+	if !found {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st, ok := c.m[id]
+	if !ok {
+		return
+	}
+	st.lastSent = size
+	st.proofs = append(st.proofs, proofEntry{maxSn, size})
+	if len(st.proofs) > 256 {
+		st.proofs = st.proofs[len(st.proofs)-256:]
+	}
+}
+
+// noteUna records KCP una from an upstream packet. Advancing una
+// proves only the most recent recorded response whose segments it
+// covers; see proofs above.
 func (c *rzClients) noteUna(id turbotunnel.ClientID, p []byte) {
 	if len(p) < 24 {
 		return
@@ -584,17 +642,23 @@ func (c *rzClients) noteUna(id turbotunnel.ClientID, p []byte) {
 	}
 	if int32(una-st.lastUna) > 0 {
 		st.lastUna = una
-		st.lastProgress = time.Now()
-		// Only a data-bearing response counts as size proof, and
-		// growth is gradual: una advancing can be ACKing segments
-		// from an earlier, smaller response, so proof can be
-		// optimistic. The stall decay in sendLoop is what keeps a
-		// falsely proven size from blackholing the session for
-		// good (23 Dec 2026: proven only ever grew, so once the
-		// size passed what the resolver path delivers, downstream
-		// died until the client reconnected with a fresh ID).
-		if st.lastSent > st.proven {
-			st.proven = st.lastSent
+		now := time.Now()
+		st.lastProgress = now
+		credited := 0
+		kept := st.proofs[:0]
+		for _, e := range st.proofs {
+			if int32(una-e.maxSn) > 0 {
+				credited = e.size // latest covered response wins
+			} else {
+				kept = append(kept, e)
+			}
+		}
+		st.proofs = kept
+		if credited > st.proven {
+			st.proven = credited
+		}
+		if st.stalls > 0 && now.Sub(st.lastDecay) > 20*time.Second {
+			st.stalls = 0 // sustained progress: stall history forgiven
 		}
 		allowed := st.proven + 192
 		if allowed < 512 {
@@ -602,6 +666,9 @@ func (c *rzClients) noteUna(id turbotunnel.ClientID, p []byte) {
 		}
 		if allowed > maxUDPPayload {
 			allowed = maxUDPPayload
+		}
+		if now.Before(st.probationUntil) && allowed > st.probationCap {
+			allowed = st.probationCap
 		}
 		st.allowed = allowed
 	}
@@ -654,26 +721,48 @@ func trimBundle(packets [][]byte, target int, wireLen func([][]byte) int) (kept,
 
 // decayOnStall shrinks the adaptive response size when ACKs stop
 // advancing: the path is not delivering responses this large.
-// Shrinking both allowed and proven to 3/4 (floor 512) instead of
-// falling back to a possibly false proven size means repeated
-// stalls always shrink back to the size that worked at session
-// start, instead of blackholing downstream until the client
-// reconnects. 3/4 rather than halving (24 Dec 2026): a brief ACK
-// stall during a download (resolver rate limiting) halved the
-// size to 512 and regrowth was slow, so downloads felt throttled
-// while scrolling stayed fine.
+// First stall decays to 3/4 (a brief resolver rate-limit stall
+// should not crater downloads, 24 Dec 2026); repeated stalls
+// decay harder and faster (2/3, then straight to the 512 floor)
+// and probation caps regrowth for 20 s, because the observed
+// failure was oscillation: decay to 924, one ping ACK regrew
+// allowed to 1232, repeat forever, internet mati while ping
+// jalan (233/noob journal 25 Dec 2026). lastProgress is NOT
+// reset here, so a continuing stall keeps decaying every 2 s
+// until 512 instead of waiting a fresh 4 s each step.
 // Caller must hold clients.mu. Reports whether it decayed.
 func decayOnStall(st *rzClientState, now time.Time) bool {
-	if st.allowed <= 512 || now.Sub(st.lastProgress) <= 4*time.Second {
+	if st.allowed <= 512 {
 		return false
 	}
-	st.allowed = st.allowed * 3 / 4
+	threshold := 4 * time.Second
+	if st.stalls > 0 {
+		threshold = 2 * time.Second
+	}
+	if now.Sub(st.lastProgress) <= threshold {
+		return false
+	}
+	if !st.lastDecay.IsZero() && now.Sub(st.lastDecay) < 2*time.Second {
+		return false
+	}
+	switch st.stalls {
+	case 0:
+		st.allowed = st.allowed * 3 / 4
+	case 1:
+		st.allowed = st.allowed * 2 / 3
+	default:
+		st.allowed = 512
+	}
 	if st.allowed < 512 {
 		st.allowed = 512
 	}
 	st.proven = st.allowed
 	st.lastSent = 0
-	st.lastProgress = now
+	st.proofs = nil
+	st.stalls++
+	st.lastDecay = now
+	st.probationCap = st.allowed
+	st.probationUntil = now.Add(20 * time.Second)
 	return true
 }
 
@@ -781,7 +870,7 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 			st := clients.get(rec.ClientID)
 			clients.mu.Lock()
 			if decayOnStall(st, time.Now()) {
-				log.Printf("client %x: no ACK progress, response size decayed to %d", rec.ClientID[:4], st.allowed)
+				log.Printf("client %x: no ACK progress (stall %d), response size decayed to %d", rec.ClientID[:4], st.stalls, st.allowed)
 			}
 			allowed = st.allowed
 			clients.mu.Unlock()
@@ -949,13 +1038,9 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 		// Now we actually send the message as a UDP packet.
 		_, err := dnsConn.WriteTo(buf, rec.Addr)
 		if err == nil && dataBearing {
-			// Only data-bearing responses are size proof; an
-			// empty answer being ACKed proves nothing about
-			// large-response delivery.
-			st := clients.get(rec.ClientID)
-			clients.mu.Lock()
-			st.lastSent = len(buf)
-			clients.mu.Unlock()
+			// Only data-bearing responses can become size proof,
+			// and only once una covers their segments.
+			clients.recordSent(rec.ClientID, bundle, len(buf))
 		}
 		if err != nil {
 			// net.ErrClosed means we'll never be able to send on

@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net"
 	"sync"
 	"testing"
 	"time"
 
 	"www.bamsoftware.com/git/dnstt.git/dns"
+	"www.bamsoftware.com/git/dnstt.git/turbotunnel"
 )
 
 func TestEncodeAnswer(t *testing.T) {
@@ -272,7 +274,9 @@ func TestDecayOnStall(t *testing.T) {
 	if decayOnStall(st, now) {
 		t.Fatal("no decay while ACKs are progressing")
 	}
-	for _, want := range []int{924, 693, 519, 512} {
+	// Repeated stalls decay harder: 3/4, then 2/3, then floor.
+	for _, want := range []int{924, 616, 512} {
+		now = now.Add(3 * time.Second)
 		st.lastProgress = now.Add(-5 * time.Second)
 		if !decayOnStall(st, now) || st.allowed != want || st.proven != want {
 			t.Fatalf("decay: allowed=%d proven=%d want %d", st.allowed, st.proven, want)
@@ -349,5 +353,52 @@ func TestTrimBundle(t *testing.T) {
 	kept, dropped = trimBundle(pkts, 2000, wireLen)
 	if len(kept) != 4 || len(dropped) != 0 {
 		t.Fatalf("fitting bundle must stay whole, kept %v dropped %v", kept, dropped)
+	}
+}
+
+// Size proof: a dropped large response must not be proven by a
+// later small retransmit unblocking una (ping jalan, internet
+// mati oscillation, 25 Dec 2026), and probation after a decay
+// must cap regrowth.
+func TestSizeProofAndProbation(t *testing.T) {
+	kcpPkt := func(cmd byte, sn, una uint32) []byte {
+		p := make([]byte, 24)
+		p[4] = cmd
+		binary.LittleEndian.PutUint32(p[12:16], sn)
+		binary.LittleEndian.PutUint32(p[16:20], una)
+		return p
+	}
+	clients := newRzClients()
+	var id turbotunnel.ClientID
+	copy(id[:], "testclient")
+	st := clients.get(id)
+	// Large response carrying sn 10 dropped by resolver; small
+	// retransmit of sn 10 (512 bytes) gets through, una -> 11.
+	clients.recordSent(id, [][]byte{kcpPkt(81, 10, 0)}, 1232)
+	clients.recordSent(id, [][]byte{kcpPkt(81, 10, 0)}, 512)
+	clients.noteUna(id, kcpPkt(82, 0, 10)) // init
+	clients.noteUna(id, kcpPkt(82, 0, 11))
+	if st.proven != 512 {
+		t.Fatalf("proven=%d, want 512 (small retransmit must not prove 1232)", st.proven)
+	}
+	if st.allowed > 512+192 {
+		t.Fatalf("allowed=%d regrew past proven+192", st.allowed)
+	}
+	// A genuinely delivered large response does prove its size.
+	clients.recordSent(id, [][]byte{kcpPkt(81, 11, 0)}, 1100)
+	clients.noteUna(id, kcpPkt(82, 0, 12))
+	if st.proven != 1100 {
+		t.Fatalf("proven=%d, want 1100", st.proven)
+	}
+	// After a decay, probation caps regrowth even if una advances.
+	st.allowed, st.proven = 1232, 1232
+	st.lastProgress = time.Now().Add(-5 * time.Second)
+	if !decayOnStall(st, time.Now()) || st.allowed != 924 {
+		t.Fatalf("decay allowed=%d, want 924", st.allowed)
+	}
+	clients.recordSent(id, [][]byte{kcpPkt(81, 12, 0)}, 900)
+	clients.noteUna(id, kcpPkt(82, 0, 13))
+	if st.allowed > 924 {
+		t.Fatalf("allowed=%d regrew during probation, want <=924", st.allowed)
 	}
 }
