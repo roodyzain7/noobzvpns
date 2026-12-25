@@ -313,21 +313,39 @@ def links(u):
 def slowdns(u):
     name, uuid, out = u["username"], u["uuid"], []
     protocols = u.get("protocols", [])
-    # SlowDNS HC: binary HC resmi loopback -> sslh -> mux raw TCP.
-    # Hanya VLESS (VMess/Trojan lewat mux HC pasti gagal), link
-    # type=tcp port 443, bukan WS. Tampil hanya bila HC terpasang.
-    if "vless" in protocols and HC_NS and HC_KEY:
-        out.append(("SlowDNS HC",
-                    f"Nameserver : {HC_NS}\n"
-                    f"DNS Server : {DNS}\n"
-                    f"Public Key : {HC_KEY}\n"
-                    "Type       : NULL\n"
-                    f"Link       : vless://{uuid}@{HOST}:443?encryption=none"
-                    f"&security=none&type=tcp#{name}-slowdns"))
+    # SlowDNS HC: binary HC resmi loopback -> sslh 2222. VLESS
+    # type=tcp port 443 lewat mux raw (--anyprot), VMess/Trojan
+    # WS non-TLS port 80 lewat sslh --http 127.0.0.1:80 (terbukti
+    # live noob 25 Des 2026: WS /vmess dan /trojan balas 101, SSH
+    # tetap; path mengikuti route live, 109 /vmess-ws + /trojan-ws).
+    # Tampil hanya bila HC terpasang.
+    if any(p in protocols for p in ("vless", "vmess", "trojan")) and HC_NS and HC_KEY:
+        body = (f"Nameserver : {HC_NS}\n"
+                f"DNS Server : {DNS}\n"
+                f"Public Key : {HC_KEY}\n"
+                "Type       : NULL")
+        if "vless" in protocols:
+            body += (f"\nLink       : vless://{uuid}@{HOST}:443"
+                     f"?encryption=none&security=none&type=tcp#{name}-slowdns")
+        if "vmess" in protocols:
+            cfg = {"v": "2", "ps": name + "-slowdns", "add": HOST,
+                   "port": "80", "id": uuid, "aid": "0", "net": "ws",
+                   "type": "none", "host": HOST,
+                   "path": ROUTES.get("vmess") or "/vmess", "tls": ""}
+            body += "\nLink VMess : vmess://" + base64.b64encode(
+                json.dumps(cfg).encode()).decode()
+        if "trojan" in protocols:
+            encoded_path = urllib.parse.quote(
+                ROUTES.get("trojan") or "/trojan", safe="")
+            body += (f"\nLink Trojan : trojan://{uuid}@{HOST}:80"
+                     f"?security=none&type=ws&host={HOST}"
+                     f"&path={encoded_path}#{name}-slowdns")
+        out.append(("SlowDNS HC", body))
     # SlowDNS Surya: binary Surya resmi loopback. VLESS TCP 443
-    # (mux raw), VMess WS non-TLS port 80 lewat -sniff-http binary
-    # Surya -> HAProxy (path mengikuti route live, 109 /vmess-ws).
-    if ("vless" in protocols or "vmess" in protocols) and SURYA_NS and SURYA_KEY:
+    # (mux raw), VMess/Trojan WS non-TLS port 80 lewat -sniff-http
+    # binary Surya -> HAProxy (path mengikuti route live,
+    # 109 /vmess-ws + /trojan-ws).
+    if any(p in protocols for p in ("vless", "vmess", "trojan")) and SURYA_NS and SURYA_KEY:
         body = (f"Nameserver : {SURYA_NS}\n"
                 f"DNS Server : {DNS}\n"
                 f"Public Key : {SURYA_KEY}\n"
@@ -343,6 +361,12 @@ def slowdns(u):
                    "path": ROUTES.get("vmess") or "/vmess", "tls": ""}
             body += "\nLink VMess : vmess://" + base64.b64encode(
                 json.dumps(cfg).encode()).decode()
+        if "trojan" in protocols:
+            encoded_path = urllib.parse.quote(
+                ROUTES.get("trojan") or "/trojan", safe="")
+            body += (f"\nLink Trojan : trojan://{uuid}@{HOST}:80"
+                     f"?security=none&type=ws&host={HOST}"
+                     f"&path={encoded_path}#{name}-surya")
         out.append(("SlowDNS Surya", body))
     # SlowDNS 1FTunnel: semua protokol Xray. Path mengikuti route
     # front live (109 /vless-ws, panel generik /vless).

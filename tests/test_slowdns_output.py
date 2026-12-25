@@ -75,6 +75,13 @@ class SlowdnsOutput109Test(unittest.TestCase):
         self.assertIn("slow.sg.example.id", sections["SlowDNS HC"])
         self.assertIn("Type       : NULL", sections["SlowDNS HC"])
         self.assertIn("type=tcp#aku-slowdns", sections["SlowDNS HC"])
+        self.assertIn("Link VMess : vmess://", sections["SlowDNS HC"])
+        self.assertIn(
+            "Link Trojan : trojan://"
+            "11111111-2222-3333-4444-555555555555@sg.example.id:80"
+            "?security=none&type=ws&host=sg.example.id"
+            "&path=%2Ftrojan-ws#aku-slowdns",
+            sections["SlowDNS HC"])
 
         self.assertIn("SlowDNS Surya", sections)
         self.assertIn("surya.sg.example.id", sections["SlowDNS Surya"])
@@ -82,6 +89,12 @@ class SlowdnsOutput109Test(unittest.TestCase):
         self.assertIn("Verifikasi : Nyalakan (SuryaVPN)",
                       sections["SlowDNS Surya"])
         self.assertIn("type=tcp#aku-surya", sections["SlowDNS Surya"])
+        self.assertIn(
+            "Link Trojan : trojan://"
+            "11111111-2222-3333-4444-555555555555@sg.example.id:80"
+            "?security=none&type=ws&host=sg.example.id"
+            "&path=%2Ftrojan-ws#aku-surya",
+            sections["SlowDNS Surya"])
 
         self.assertIn("path=%2Fvless-ws#aku-1ftunnel",
                       sections["SlowDNS 1FTunnel VLESS"])
@@ -90,13 +103,20 @@ class SlowdnsOutput109Test(unittest.TestCase):
         self.assertIn("domain=slow-sg.example.id",
                       sections["DNSTT DeemXray"])
 
-    def test_vmess_surya_ws_tanpa_hc_dnstt(self):
+    def test_vmess_hc_surya_ws_tanpa_dnstt(self):
         sections = dict(self.output.slowdns({
             "username": "aku",
             "uuid": "11111111-2222-3333-4444-555555555555",
             "protocols": ["vmess"],
         }))
-        self.assertNotIn("SlowDNS HC", sections)
+        self.assertIn("SlowDNS HC", sections)
+        hc_link = sections["SlowDNS HC"].split("vmess://")[-1].strip()
+        hc_cfg = json.loads(base64.b64decode(hc_link))
+        self.assertEqual(hc_cfg["ps"], "aku-slowdns")
+        self.assertEqual(hc_cfg["port"], "80")
+        self.assertEqual(hc_cfg["net"], "ws")
+        self.assertEqual(hc_cfg["path"], "/vmess-ws")
+        self.assertEqual(hc_cfg["tls"], "")
         self.assertIn("SlowDNS Surya", sections)
         link = sections["SlowDNS Surya"].split("vmess://")[-1].strip()
         cfg = json.loads(base64.b64decode(link))

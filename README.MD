@@ -57,7 +57,8 @@ type CAA, catatan anti-bengong + MTU, tombol Salin) tanpa login
 kedua, dan output SlowDNS/DNSTT sekalian tampil di modal
 **Configuration Links**. HC/Surya hanya tampil bila binary resmi
 loopback-nya memang terpasang (HC Type NULL, Surya Type Automatic +
-verifikasi SuryaVPN nyalakan; VLESS TCP 443, VMess WS 80). DNSTT
+verifikasi SuryaVPN nyalakan; VLESS TCP 443, VMess/Trojan WS 80 —
+HC lewat sslh `--http 127.0.0.1:80`). DNSTT
 VMess/Trojan tidak ditampilkan, DeemXray menolak import-nya.
 Nameserver, public key, dan path route dibaca dari unit SlowDNS
 live, jadi susunan custom seperti 109 (`slowdns-xq-test`,

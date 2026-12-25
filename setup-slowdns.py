@@ -387,7 +387,8 @@ WantedBy=multi-user.target
                 n["host"], "(kunci tidak ditimpa)")
         else:
             log("unit slowdns-roodyzain.service sudah sesuai domain", n["host"])
-    # sslh: SSH -> 22, selain itu -> mux SlowDNS 10089
+    # sslh: SSH -> 22, HTTP/WS -> 80 (VMess/Trojan HC), selain itu
+    # -> mux SlowDNS 10089 (VLESS TCP HC)
     if (os.path.exists(SSLH_DEFAULT) or shutil.which("sslh")
             or os.path.isdir(os.path.dirname(SSLH_DEFAULT))):
         cur = open(SSLH_DEFAULT).read() if os.path.exists(SSLH_DEFAULT) else ""
@@ -396,6 +397,7 @@ WantedBy=multi-user.target
             with open(SSLH_DEFAULT, "w") as f:
                 f.write('RUN=yes\nDAEMON_OPTS="--user sslh '
                         '--listen 127.0.0.1:2222 --ssh 127.0.0.1:22 '
+                        '--http 127.0.0.1:80 '
                         '--anyprot 127.0.0.1:10089"\n')
             log("/etc/default/sslh ditulis (listen 127.0.0.1:2222)")
         systemctl("enable", "--now", "sslh.service")
