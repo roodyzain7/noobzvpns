@@ -60,18 +60,44 @@ func modeQTypes(mode string) map[uint16]bool {
 	}
 }
 
-// payloadLimit caps downstream payload bytes for a QTYPE so the whole
-// response stays within the MTU. Name-carrying types are small.
-func payloadLimit(qtype uint16, maxEncoded int) int {
+// payloadLimitFor caps downstream payload bytes for a QTYPE so the
+// whole response stays within the adaptive allowed size, using the
+// actual question wire length of this query. The old limit assumed
+// a worst-case 255-byte question name (computeMaxEncodedPayload),
+// so with a real ~150-byte name every response was underfilled by
+// ~100 bytes at 1232 and ~50% at 512 — sustained downstream
+// (streaming video) paid that on every poll (25 Dec 2026).
+// sendLoop still trims the bundle to the exact cap, so a slight
+// overestimate here costs nothing; underestimate is the waste.
+func payloadLimitFor(qtype uint16, allowed, questionWire int) int {
+	// header 12 + question + answer RR header 12 (compression
+	// pointer) + OPT 11 + slack for encoding length bytes.
+	room := allowed - 12 - questionWire - 12 - 11 - 8
+	if room < 64 {
+		room = 64
+	}
 	switch qtype {
 	case rrA:
-		return 64
+		// 4 payload bytes per 16 wire bytes (one RR each).
+		return room / 4
 	case rrAAAA:
-		return 256
-	case rrNS, rrCNAME, rrMX, rrSRV:
-		return 150
-	default:
-		return maxEncoded
+		// 16 payload bytes per 28 wire bytes.
+		return room * 16 / 28
+	case rrNS, rrCNAME:
+		// base32 name encoding: 5 payload per 8 chars + suffix.
+		return room*5/8 - 16
+	case rrMX:
+		return room*5/8 - 18
+	case rrSRV:
+		return room*5/8 - 22
+	case rrDNSKEY:
+		return room - 21
+	case rrSVCB, rrHTTPS:
+		return room - 8
+	case rrTXT:
+		return room - room/255 - 1
+	default: // rrNULL and anything else: raw payload
+		return room
 	}
 }
 

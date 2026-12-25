@@ -222,13 +222,11 @@ func TestDecayOnStall(t *testing.T) {
 	if decayOnStall(st, now) {
 		t.Fatal("no decay while ACKs are progressing")
 	}
-	st.lastProgress = now.Add(-4 * time.Second)
-	if !decayOnStall(st, now) || st.allowed != 616 || st.proven != 616 {
-		t.Fatalf("first decay: allowed=%d proven=%d", st.allowed, st.proven)
-	}
-	st.lastProgress = now.Add(-4 * time.Second)
-	if !decayOnStall(st, now) || st.allowed != 512 || st.proven != 512 {
-		t.Fatalf("second decay must floor at 512: allowed=%d proven=%d", st.allowed, st.proven)
+	for _, want := range []int{924, 693, 519, 512} {
+		st.lastProgress = now.Add(-5 * time.Second)
+		if !decayOnStall(st, now) || st.allowed != want || st.proven != want {
+			t.Fatalf("decay: allowed=%d proven=%d want %d", st.allowed, st.proven, want)
+		}
 	}
 	st.lastProgress = now.Add(-time.Minute)
 	if decayOnStall(st, now) {
@@ -260,5 +258,46 @@ func TestResponseForPayloadSize(t *testing.T) {
 	q.Additional = []dns.RR{{Name: dns.Name{}, Type: dns.RRTypeOPT, Class: 1232}}
 	if _, _, ps := responseFor(q, domain, "1f"); ps != 1232 {
 		t.Fatalf("with EDNS: got %d want 1232", ps)
+	}
+}
+
+// Streaming fix (25 Dec 2026): payload limit uses the actual
+// question length, so a typical ~150-byte name packs far more
+// per response than the old worst-case-255 limit, especially at
+// the 512 floor.
+func TestPayloadLimitFor(t *testing.T) {
+	if got := payloadLimitFor(rrSVCB, 1232, 150); got < 950 {
+		t.Errorf("SVCB 1232 q150: got %d, want >=950", got)
+	}
+	if got := payloadLimitFor(rrSVCB, 512, 150); got < 300 {
+		t.Errorf("SVCB 512 q150: got %d, want >=300", got)
+	}
+	if got := payloadLimitFor(rrSVCB, 1232, 259); got >= payloadLimitFor(rrSVCB, 1232, 150) {
+		t.Errorf("longer question must pack less, got %d", got)
+	}
+	if got := payloadLimitFor(rrAAAA, 1232, 150); got <= 256 {
+		t.Errorf("AAAA cap should exceed old fixed 256, got %d", got)
+	}
+	if got := payloadLimitFor(rrA, 1232, 150); got <= 64 {
+		t.Errorf("A cap should exceed old fixed 64, got %d", got)
+	}
+}
+
+// Overflowed bundles trim from the end and keep order, instead
+// of being answered empty with every segment lost.
+func TestTrimBundle(t *testing.T) {
+	pkts := [][]byte{{1}, {2}, {3}, {4}}
+	wireLen := func(p [][]byte) int { return 100 + 200*len(p) }
+	kept, dropped := trimBundle(pkts, 512, wireLen)
+	if len(kept) != 2 || len(dropped) != 2 || dropped[0][0] != 3 || dropped[1][0] != 4 {
+		t.Fatalf("kept %v dropped %v", kept, dropped)
+	}
+	kept, dropped = trimBundle(pkts[:1], 512, wireLen)
+	if len(kept) != 1 || len(dropped) != 0 {
+		t.Fatalf("single packet must be kept, kept %v dropped %v", kept, dropped)
+	}
+	kept, dropped = trimBundle(pkts, 2000, wireLen)
+	if len(kept) != 4 || len(dropped) != 0 {
+		t.Fatalf("fitting bundle must stay whole, kept %v dropped %v", kept, dropped)
 	}
 }
