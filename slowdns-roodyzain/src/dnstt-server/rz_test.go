@@ -214,6 +214,56 @@ func TestFwdSessionsCap(t *testing.T) {
 	}
 }
 
+// Eviction must skip a session whose response is still pending:
+// dropping it loses the HC poll response and the client times out
+// (noob, 25 Dec 2026). The next-oldest idle session goes instead.
+func TestFwdEvictionSkipsPending(t *testing.T) {
+	oldDial := fwdDial
+	fwdDial = func(target string) (fwdConn, error) { return &fakeFwdConn{}, nil }
+	defer func() { fwdDial = oldDial }()
+	fwdSessions.Lock()
+	saved := fwdSessions.m
+	fwdSessions.m = make(map[string]*fwdSession)
+	fwdSessions.Unlock()
+	defer func() {
+		fwdSessions.Lock()
+		fwdSessions.m = saved
+		fwdSessions.Unlock()
+	}()
+
+	now := time.Now()
+	keys := make([]string, 0, fwdSessionsMax)
+	for i := 0; i < fwdSessionsMax; i++ {
+		key := net.JoinHostPort("192.0.2.1", string(rune(10000+i))) + "->127.0.0.1:5353"
+		keys = append(keys, key)
+		fwdSessions.Lock()
+		_, _, _, err := fwdGet(key, "127.0.0.1:5353", now.Add(time.Duration(i)*time.Second))
+		fwdSessions.Unlock()
+		if err != nil {
+			t.Fatalf("session %d: %v", i, err)
+		}
+	}
+	// Oldest session is still waiting for its response.
+	fwdSessions.Lock()
+	fwdSessions.m[keys[0]].pending = 1
+	_, _, evicted, err := fwdGet("192.0.2.2:1->127.0.0.1:5353", "127.0.0.1:5353", now.Add(time.Hour))
+	_, oldestAlive := fwdSessions.m[keys[0]]
+	_, secondAlive := fwdSessions.m[keys[1]]
+	fwdSessions.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evicted) != 1 {
+		t.Fatalf("expected 1 eviction, got %d", len(evicted))
+	}
+	if !oldestAlive {
+		t.Fatal("pending session was evicted")
+	}
+	if secondAlive {
+		t.Fatal("oldest idle session should have been evicted")
+	}
+}
+
 // A falsely proven large response size must decay back to 512 on
 // repeated stalls, never lock the session into a blackhole.
 func TestDecayOnStall(t *testing.T) {

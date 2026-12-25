@@ -442,14 +442,25 @@ func demuxLoop(real net.PacketConn, handlers []*rzHandler, mu *sync.Mutex) error
 // rotate their source port per query, so a session per client
 // address is usually used once; with a 64 KB read buffer and a
 // 180 s idle timeout, thousands of one-shot sessions accumulated
-// to over 1 GB RSS in two hours on noob (23 Dec 2026). Now: small
-// buffer (DNSTT responses are at most ~1232 bytes), 60 s idle,
-// and a hard cap with oldest-first eviction. An evicted session
-// only loses a late response; the client retries with a new query.
+// to over 1 GB RSS in two hours on noob (23 Dec 2026).
+//
+// But the cap must not evict a session whose response has not come
+// back yet: the HC loopback holds a poll query up to ~1 s waiting
+// for downstream data, and at HC query rates a 1024 cap with 60 s
+// idle stayed permanently full on noob (1012 sockets, 25 Dec
+// 2026), so every new query evicted a seconds-old session and
+// dropped its pending response — the HC client saw fast timeouts
+// and the session died with EOF within minutes. Now: cap 4096,
+// 15 s idle (a one-shot session is dead weight after its response;
+// the tunnel is keyed by ClientID, not source address, so a later
+// query from the same address just opens a fresh session), and
+// eviction skips sessions with a response still pending, growing
+// past the cap up to a hard cap before dropping a pending one.
 const (
-	fwdSessionsMax = 1024
-	fwdIdleTimeout = 60 * time.Second
-	fwdRespBufSize = 4096
+	fwdSessionsMax     = 4096
+	fwdSessionsHardMax = 8192
+	fwdIdleTimeout     = 15 * time.Second
+	fwdRespBufSize     = 4096
 )
 
 type fwdConn interface {
@@ -462,6 +473,9 @@ type fwdConn interface {
 type fwdSession struct {
 	conn     fwdConn
 	lastUsed time.Time
+	// pending counts queries written whose response has not been
+	// read back yet. Guarded by fwdSessions.Lock.
+	pending int
 }
 
 var fwdSessions = struct {
@@ -507,8 +521,16 @@ func fwdGet(key, target string, now time.Time) (*fwdSession, bool, []fwdConn, er
 	for len(fwdSessions.m) > fwdSessionsMax {
 		oldestKey := ""
 		var oldest *fwdSession
+		oldestPendingKey := ""
+		var oldestPending *fwdSession
 		for k, s := range fwdSessions.m {
 			if k == key {
+				continue
+			}
+			if s.pending > 0 {
+				if oldestPending == nil || s.lastUsed.Before(oldestPending.lastUsed) {
+					oldestPendingKey, oldestPending = k, s
+				}
 				continue
 			}
 			if oldest == nil || s.lastUsed.Before(oldest.lastUsed) {
@@ -516,7 +538,13 @@ func fwdGet(key, target string, now time.Time) (*fwdSession, bool, []fwdConn, er
 			}
 		}
 		if oldest == nil {
-			break
+			// Every session is still waiting for its response.
+			// Grow past the cap rather than drop a pending
+			// response; only the hard cap forces eviction.
+			if len(fwdSessions.m) <= fwdSessionsHardMax || oldestPending == nil {
+				break
+			}
+			oldestKey, oldest = oldestPendingKey, oldestPending
 		}
 		delete(fwdSessions.m, oldestKey)
 		evicted = append(evicted, oldest.conn)
@@ -555,6 +583,9 @@ func forwardUDP(real net.PacketConn, mu *sync.Mutex, target string, buf []byte, 
 				}
 				fwdSessions.Lock()
 				sess.lastUsed = time.Now()
+				if sess.pending > 0 {
+					sess.pending--
+				}
 				fwdSessions.Unlock()
 				capture("out", addr, resp[:n])
 				mu.Lock()
@@ -566,7 +597,17 @@ func forwardUDP(real net.PacketConn, mu *sync.Mutex, target string, buf []byte, 
 			}
 		}(sess, addr, key)
 	}
-	sess.conn.Write(buf)
+	fwdSessions.Lock()
+	sess.pending++
+	sess.lastUsed = time.Now()
+	fwdSessions.Unlock()
+	if _, err := sess.conn.Write(buf); err != nil {
+		fwdSessions.Lock()
+		if sess.pending > 0 {
+			sess.pending--
+		}
+		fwdSessions.Unlock()
+	}
 }
 
 // routeUpstream picks the TCP upstream for a stream. With xray routes
