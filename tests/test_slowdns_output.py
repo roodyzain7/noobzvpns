@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import json
 import os
@@ -89,14 +90,21 @@ class SlowdnsOutput109Test(unittest.TestCase):
         self.assertIn("domain=slow-sg.example.id",
                       sections["DNSTT DeemXray"])
 
-    def test_vmess_tanpa_hc_surya_dnstt(self):
+    def test_vmess_surya_ws_tanpa_hc_dnstt(self):
         sections = dict(self.output.slowdns({
             "username": "aku",
             "uuid": "11111111-2222-3333-4444-555555555555",
             "protocols": ["vmess"],
         }))
         self.assertNotIn("SlowDNS HC", sections)
-        self.assertNotIn("SlowDNS Surya", sections)
+        self.assertIn("SlowDNS Surya", sections)
+        link = sections["SlowDNS Surya"].split("vmess://")[-1].strip()
+        cfg = json.loads(base64.b64decode(link))
+        self.assertEqual(cfg["ps"], "aku-surya")
+        self.assertEqual(cfg["port"], "80")
+        self.assertEqual(cfg["net"], "ws")
+        self.assertEqual(cfg["path"], "/vmess-ws")
+        self.assertEqual(cfg["tls"], "")
         self.assertNotIn("DNSTT DeemXray", sections)
         self.assertIn("SlowDNS 1FTunnel VMESS", sections)
 

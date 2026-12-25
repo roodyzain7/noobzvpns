@@ -324,16 +324,26 @@ def slowdns(u):
                     "Type       : NULL\n"
                     f"Link       : vless://{uuid}@{HOST}:443?encryption=none"
                     f"&security=none&type=tcp#{name}-slowdns"))
-    # SlowDNS Surya: binary Surya resmi loopback, pola sama HC.
-    if "vless" in protocols and SURYA_NS and SURYA_KEY:
-        out.append(("SlowDNS Surya",
-                    f"Nameserver : {SURYA_NS}\n"
-                    f"DNS Server : {DNS}\n"
-                    f"Public Key : {SURYA_KEY}\n"
-                    "Type       : Automatic\n"
-                    "Verifikasi : Nyalakan (SuryaVPN)\n"
-                    f"Link       : vless://{uuid}@{HOST}:443?encryption=none"
-                    f"&security=none&type=tcp#{name}-surya"))
+    # SlowDNS Surya: binary Surya resmi loopback. VLESS TCP 443
+    # (mux raw), VMess WS non-TLS port 80 lewat -sniff-http binary
+    # Surya -> HAProxy (path mengikuti route live, 109 /vmess-ws).
+    if ("vless" in protocols or "vmess" in protocols) and SURYA_NS and SURYA_KEY:
+        body = (f"Nameserver : {SURYA_NS}\n"
+                f"DNS Server : {DNS}\n"
+                f"Public Key : {SURYA_KEY}\n"
+                "Type       : Automatic\n"
+                "Verifikasi : Nyalakan (SuryaVPN)")
+        if "vless" in protocols:
+            body += (f"\nLink       : vless://{uuid}@{HOST}:443"
+                     f"?encryption=none&security=none&type=tcp#{name}-surya")
+        if "vmess" in protocols:
+            cfg = {"v": "2", "ps": name + "-surya", "add": HOST,
+                   "port": "80", "id": uuid, "aid": "0", "net": "ws",
+                   "type": "none", "host": HOST,
+                   "path": ROUTES.get("vmess") or "/vmess", "tls": ""}
+            body += "\nLink VMess : vmess://" + base64.b64encode(
+                json.dumps(cfg).encode()).decode()
+        out.append(("SlowDNS Surya", body))
     # SlowDNS 1FTunnel: semua protokol Xray. Path mengikuti route
     # front live (109 /vless-ws, panel generik /vless).
     for p in protocols:
