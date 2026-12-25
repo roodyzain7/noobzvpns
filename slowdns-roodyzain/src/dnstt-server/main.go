@@ -528,6 +528,12 @@ type rzClientState struct {
 	unaInit      bool
 	lastProgress time.Time
 	lastSeen     time.Time
+	// pending holds bundled packets trimmed off a response that
+	// overflowed the size cap; they go first into the next
+	// response instead of being dropped for KCP to retransmit
+	// after an RTO stall (25 Dec 2026: overflowed bundles were
+	// answered empty, losing every segment in them).
+	pending [][]byte
 }
 
 type rzClients struct {
@@ -599,6 +605,51 @@ func (c *rzClients) noteUna(id turbotunnel.ClientID, p []byte) {
 		}
 		st.allowed = allowed
 	}
+}
+
+// takePending removes and returns the client's trimmed-off packets.
+func (c *rzClients) takePending(id turbotunnel.ClientID) [][]byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st, ok := c.m[id]
+	if !ok || len(st.pending) == 0 {
+		return nil
+	}
+	p := st.pending
+	st.pending = nil
+	return p
+}
+
+// addPending queues trimmed-off packets for the next response,
+// ahead of anything already pending. Capped: excess is dropped
+// and KCP retransmits it, rather than growing without bound for
+// a client that stopped polling.
+func (c *rzClients) addPending(id turbotunnel.ClientID, pkts [][]byte) {
+	if len(pkts) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st, ok := c.m[id]
+	if !ok {
+		return
+	}
+	st.pending = append(pkts, st.pending...)
+	if len(st.pending) > 64 {
+		st.pending = st.pending[:64]
+	}
+}
+
+// trimBundle drops packets from the end of a bundle until its
+// wire length fits target, returning kept and dropped (in
+// original order). At least one packet is always kept.
+func trimBundle(packets [][]byte, target int, wireLen func([][]byte) int) (kept, dropped [][]byte) {
+	kept = packets
+	for len(kept) > 1 && wireLen(kept) > target {
+		dropped = append([][]byte{kept[len(kept)-1]}, dropped...)
+		kept = kept[:len(kept)-1]
+	}
+	return kept, dropped
 }
 
 // decayOnStall shrinks the adaptive response size when ACKs stop
@@ -722,22 +773,37 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 		}
 
 		payloadLen := 0
+		var bundle [][]byte
+		allowed := 0
 		if rec.Resp.Rcode() == dns.RcodeNoError && len(rec.Resp.Question) == 1 {
 			// If it's a non-error response, we can fill the Answer
 			// section with downstream packets.
-
-			// Any changes to how responses are built need to happen
-			// also in computeMaxEncodedPayload.
-			var payload bytes.Buffer
 			st := clients.get(rec.ClientID)
 			clients.mu.Lock()
 			if decayOnStall(st, time.Now()) {
 				log.Printf("client %x: no ACK progress, response size decayed to %d", rec.ClientID[:4], st.allowed)
 			}
-			allowed := st.allowed
+			allowed = st.allowed
 			clients.mu.Unlock()
 			allowed = capAllowed(allowed, rec.PayloadSize)
-			limit := payloadLimit(rec.Resp.Question[0].Type, maxEncodedFor(allowed))
+			questionWire := 4 // QTYPE + QCLASS
+			for _, label := range rec.Resp.Question[0].Name {
+				questionWire += len(label) + 1
+			}
+			questionWire++ // terminating null label
+			limit := payloadLimitFor(rec.Resp.Question[0].Type, allowed, questionWire)
+			// Packets trimmed off an earlier overflowing bundle
+			// go first, ahead of the outgoing queue.
+			var leftover [][]byte
+			for _, p := range clients.takePending(rec.ClientID) {
+				if len(leftover) > 0 || (len(bundle) > 0 && limit-(2+len(p)) < 0) {
+					leftover = append(leftover, p)
+					continue
+				}
+				limit -= 2 + len(p)
+				bundle = append(bundle, p)
+			}
+			clients.addPending(rec.ClientID, leftover)
 			// We loop and bundle as many packets from OutgoingQueue
 			// into the response as will fit. Any packet that would
 			// overflow the capacity of the DNS response, we stash
@@ -786,11 +852,10 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 				}
 
 				limit -= 2 + len(p)
-				if payload.Len() == 0 {
+				if len(bundle) == 0 {
 					// No packet length check for the first
-					// packet; if it's too large, we allow
-					// it to be truncated and dropped by the
-					// receiver.
+					// packet; trimBundle below fits it to
+					// the cap or it is dropped alone.
 				} else if limit < 0 {
 					// Stash this packet to send in the next
 					// response.
@@ -800,38 +865,74 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 				if int(uint16(len(p))) != len(p) {
 					panic(len(p))
 				}
-				binary.Write(&payload, binary.BigEndian, uint16(len(p)))
-				payload.Write(p)
+				bundle = append(bundle, p)
 			}
 			if !timerExpired && !timer.Stop() {
 				<-timer.C
 			}
-
-			payloadLen = payload.Len()
-			rec.Resp.Answer = encodeAnswer(rec.Resp.Question[0].Name, rec.Resp.Question[0].Type, rec.Resp.Question[0].Class, mode, payload.Bytes())
 		}
 
-		buf, err := rec.Resp.WireFormat()
-		if err != nil {
-			log.Printf("resp WireFormat: %v", err)
-			continue
+		buildWire := func(pkts [][]byte) []byte {
+			var payload bytes.Buffer
+			for _, p := range pkts {
+				binary.Write(&payload, binary.BigEndian, uint16(len(p)))
+				payload.Write(p)
+			}
+			q := rec.Resp.Question[0]
+			rec.Resp.Answer = encodeAnswer(q.Name, q.Type, q.Class, mode, payload.Bytes())
+			buf, err := rec.Resp.WireFormat()
+			if err != nil {
+				return nil
+			}
+			return buf
 		}
+
 		// Never send a response larger than the requester
 		// advertised, and never truncate one into corruption
 		// (a cut TXT record is discarded whole by the client,
-		// silently losing every bundled segment). If the bundle
-		// overflowed the cap, answer empty instead: the query is
-		// answered, the client keeps polling, and KCP retransmits
-		// the dropped segments into a later, smaller response.
+		// silently losing every bundled segment). A bundle that
+		// overflows the adaptive size is trimmed packet by
+		// packet from the end and the trimmed packets lead the
+		// next response, instead of answering empty and losing
+		// every segment in the bundle to an RTO retransmit.
 		capSize := maxUDPPayload
 		if rec.PayloadSize >= 512 && rec.PayloadSize < capSize {
 			capSize = rec.PayloadSize
 		}
+		var buf []byte
+		if len(bundle) > 0 {
+			target := allowed
+			if target < 512 {
+				target = 512
+			}
+			if target > capSize {
+				target = capSize
+			}
+			var dropped [][]byte
+			bundle, dropped = trimBundle(bundle, target, func(pkts [][]byte) int {
+				return len(buildWire(pkts))
+			})
+			clients.addPending(rec.ClientID, dropped)
+			buf = buildWire(bundle)
+			for _, p := range bundle {
+				payloadLen += 2 + len(p)
+			}
+		} else {
+			var err error
+			buf, err = rec.Resp.WireFormat()
+			if err != nil {
+				log.Printf("resp WireFormat: %v", err)
+				continue
+			}
+		}
 		dataBearing := payloadLen > 0
 		if len(buf) > capSize && len(rec.Resp.Question) == 1 {
+			// A single packet that cannot fit at all; answer
+			// empty and let KCP retransmit it.
 			log.Printf("response of %d bytes exceeds cap %d, answering empty", len(buf), capSize)
 			q := rec.Resp.Question[0]
 			rec.Resp.Answer = encodeAnswer(q.Name, q.Type, q.Class, mode, nil)
+			var err error
 			buf, err = rec.Resp.WireFormat()
 			if err != nil {
 				log.Printf("resp WireFormat: %v", err)
@@ -846,7 +947,7 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 		}
 
 		// Now we actually send the message as a UDP packet.
-		_, err = dnsConn.WriteTo(buf, rec.Addr)
+		_, err := dnsConn.WriteTo(buf, rec.Addr)
 		if err == nil && dataBearing {
 			// Only data-bearing responses are size proof; an
 			// empty answer being ACKed proves nothing about
@@ -1088,7 +1189,7 @@ func main() {
 	var genKey bool
 	var privkeyFilename, privkeyString, pubkeyFilename, udpAddr string
 	var recordType string
-	var hcDomain, hcPrivkeyFile, hcUpstream string
+	var hcDomain, hcPrivkeyFile, hcUpstream, hcForward string
 	var xrayDomain, xrayPrivkeyFile, xrayRoute, xrayUpstream string
 	var dnsttDomains, dnsttForwards stringList
 
@@ -1117,6 +1218,7 @@ Usage:
 	flag.StringVar(&hcDomain, "hc-domain", "", "HTTP Custom SlowDNS domain (TXT/NULL/DNSKEY/SVCB/HTTPS)")
 	flag.StringVar(&hcPrivkeyFile, "hc-privkey-file", "", "HC private key file")
 	flag.StringVar(&hcUpstream, "hc-upstream", "", "HC TCP upstream (default: main upstream)")
+	flag.StringVar(&hcForward, "hc-forward", "", "forward HC domain raw to this UDP target (official HC loopback, e.g. 127.0.0.1:5301); HC app rejects our own handshake reply (mutual Ed25519 identity), so HC must be served by the loopback binary")
 	flag.StringVar(&xrayDomain, "xray-domain", "", "1FTunnel Xray domain")
 	flag.StringVar(&xrayPrivkeyFile, "xray-privkey-file", "", "1FTunnel Xray private key file (default: main privkey)")
 	flag.StringVar(&xrayRoute, "xray-route", "", "Xray WS routes PATH=HOST:PORT[,PATH=HOST:PORT...]")
@@ -1196,7 +1298,17 @@ Usage:
 		handlers = append(handlers, &rzHandler{name: name, domain: d, privkey: key,
 			upstream: up, routes: r, mode: mode, queue: make(chan rzPacket, 2048)})
 	}
-	add("hc", hcDomain, hcPrivkeyFile, hcUpstream, "hc", nil)
+	if hcForward != "" && hcDomain != "" {
+		d, err := dns.ParseName(hcDomain)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "invalid hc domain %+q: %v\n", hcDomain, err)
+			os.Exit(1)
+		}
+		handlers = append(handlers, &rzHandler{name: "hc", domain: d, forward: hcForward})
+		log.Printf("hc forward %s -> %s", hcDomain, hcForward)
+	} else {
+		add("hc", hcDomain, hcPrivkeyFile, hcUpstream, "hc", nil)
+	}
 	add("xray", xrayDomain, xrayPrivkeyFile, xrayUpstream, "1f", routes)
 	if len(dnsttDomains) != len(dnsttForwards) {
 		fmt.Fprintln(os.Stderr, "-dnstt-domain dan -dnstt-forward harus berpasangan sama banyak")
