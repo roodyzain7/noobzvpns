@@ -17,7 +17,7 @@
 #   5. konverter /konverter/ (file + location nginx; routing HAProxy
 #      dipasang apply-haproxy-routing.py).
 # Record NS Cloudflare tetap manual; daftarnya dicetak di akhir.
-import argparse, copy, json, os, shutil, subprocess, sys, time
+import argparse, copy, json, os, re, shlex, shutil, subprocess, sys, time
 
 def env(name, default):
     return os.environ.get(name, default)
@@ -44,6 +44,7 @@ def names(host):
         "dnstt_ns": "dnstt." + host,
         "dnstt_vmess_ns": "dnstt-vmess." + host,
         "dnstt_trojan_ns": "dnstt-trojan." + host,
+        "surya_ns": "surya." + host,
     }
 
 def systemctl(*args):
@@ -55,6 +56,96 @@ def systemctl(*args):
     if r.returncode != 0:
         log("systemctl", " ".join(args), "gagal:", (r.stdout + r.stderr).strip()[-300:])
     return r.returncode == 0
+
+def _read_text(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+def _exec_tokens(unit_text):
+    text = unit_text.replace("\\\n", " ")
+    m = re.search(r"(?m)^ExecStart=(.+)$", text)
+    if not m:
+        return []
+    try:
+        return shlex.split(m.group(1))
+    except Exception:
+        return m.group(1).split()
+
+def _flag(tokens, name):
+    for i, tok in enumerate(tokens[:-1]):
+        if tok == name:
+            return tokens[i + 1]
+    return ""
+
+def _flag_pairs(tokens, first, second):
+    return [(tokens[i + 1], tokens[i + 3])
+            for i, tok in enumerate(tokens[:-3])
+            if tok == first and tokens[i + 2] == second]
+
+def _pubkey_for_privkey(path):
+    if not path:
+        return ""
+    candidates = []
+    if path.endswith(".key"):
+        candidates.append(path[:-4] + ".pub")
+    candidates.extend([path + ".pub", path + ".pubkey"])
+    for candidate in candidates:
+        value = _read_text(candidate)
+        if value:
+            return value
+    return ""
+
+def custom_front():
+    """Unit front SlowDNS custom yang sudah memegang UDP 53.
+
+    Di 109 front-nya slowdns-xq-test dengan route/domain/kunci
+    sendiri. Setup generik tidak boleh membuat unit
+    slowdns-roodyzain kedua atau menulis ulang inbound Xray-nya;
+    cukup lengkapi config output dari unit yang ada.
+    """
+    for name in ("slowdns-xq-test.service", "slowdns-1ftunnel.service"):
+        path = os.path.join(SYSTEMD_DIR, name)
+        text = _read_text(path)
+        if text:
+            return name, _exec_tokens(text)
+    return "", []
+
+def custom_output_config(n, dns_ip, old):
+    _unit, front = custom_front()
+    hc = _exec_tokens(_read_text(os.path.join(
+        SYSTEMD_DIR, "slowdns-hc-loopback.service")))
+    surya = _exec_tokens(_read_text(os.path.join(
+        SYSTEMD_DIR, "slowdns-surya-loopback.service")))
+    pairs = _flag_pairs(front, "-dnstt-domain", "-dnstt-forward")
+    surya_pair = next(((dm, fw) for dm, fw in pairs
+                       if fw.endswith(":5302") or dm.startswith("surya.")),
+                      ("", ""))
+    dnstt_pair = next(((dm, fw) for dm, fw in pairs
+                       if not fw.endswith(":5302")
+                       and not dm.startswith("surya.")), ("", ""))
+    return {
+        "host": n["host"],
+        "dns": dns_ip or old.get("dns", ""),
+        "hc_ns": _flag(front, "-hc-domain") or old.get("hc_ns", ""),
+        "hc_key": (_pubkey_for_privkey(_flag(hc, "-privkey-file"))
+                   or _read_text("/root/slowdns/server.pub")
+                   or old.get("hc_key", "")),
+        "surya_ns": (surya_pair[0]
+                     or (surya[-2] if len(surya) >= 2 else "")
+                     or old.get("surya_ns", "")),
+        "surya_key": (_pubkey_for_privkey(_flag(surya, "-privkey-file"))
+                      or _read_text("/root/slowdns-surya/server.pub")
+                      or old.get("surya_key", "")),
+        "ft_ns": _flag(front, "-xray-domain") or old.get("ft_ns", ""),
+        "ft_key": (_pubkey_for_privkey(_flag(front, "-xray-privkey-file"))
+                   or _pubkey_for_privkey(_flag(front, "-privkey-file"))
+                   or _read_text("/etc/slowdns-xq-test/key.pub")
+                   or old.get("ft_key", "")),
+        "dnstt_ns": dnstt_pair[0] or old.get("dnstt_ns", ""),
+    }
 
 # ---------- 1. inbound Xray ----------
 def inbound_templates(n):
@@ -218,9 +309,6 @@ def ensure_key(path):
     return open(pub).read().strip()
 
 def setup_slowdns_service(n, dns_ip):
-    keydir = os.path.join(NOOBZ_DIR, "slowdns-keys")
-    hc_key = ensure_key(os.path.join(keydir, "hc.key"))
-    ft_key = ensure_key(os.path.join(keydir, "x1ft.key"))
     os.makedirs(NOOBZ_DIR, exist_ok=True)
     cfg_path = os.path.join(NOOBZ_DIR, "slowdns-output.json")
     old = {}
@@ -229,9 +317,31 @@ def setup_slowdns_service(n, dns_ip):
             old = json.load(open(cfg_path))
         except Exception:
             old = {}
+    custom_unit, _front = custom_front()
+    if custom_unit:
+        cfg = custom_output_config(n, dns_ip, old)
+        if cfg != old:
+            with open(cfg_path, "w") as f:
+                json.dump(cfg, f, indent=2)
+                f.write("\n")
+            log("slowdns-output.json dilengkapi dari unit custom",
+                custom_unit)
+        else:
+            log("slowdns-output.json sudah sesuai unit custom", custom_unit)
+        log("front SlowDNS custom", custom_unit,
+            "dipertahankan; unit/inbound generik tidak ditulis")
+        systemctl("restart", "slowdns-output.service")
+        return
+    keydir = os.path.join(NOOBZ_DIR, "slowdns-keys")
+    hc_key = ensure_key(os.path.join(keydir, "hc.key"))
+    ft_key = ensure_key(os.path.join(keydir, "x1ft.key"))
+    surya_key = (_read_text("/root/slowdns-surya/server.pub")
+                 or old.get("surya_key", ""))
     cfg = {"host": n["host"],
            "dns": dns_ip or old.get("dns", ""),
            "hc_ns": n["hc_ns"], "hc_key": hc_key or old.get("hc_key", ""),
+           "surya_ns": n["surya_ns"] if surya_key else old.get("surya_ns", ""),
+           "surya_key": surya_key,
            "ft_ns": n["ft_ns"], "ft_key": ft_key or old.get("ft_key", ""),
            "dnstt_ns": n["dnstt_ns"]}
     if cfg != old:
@@ -364,13 +474,31 @@ def main():
         print("domain tidak valid:", a.domain)
         return 1
     n = names(host)
-    setup_xray(n)
+    custom_unit, _front = custom_front()
+    if custom_unit:
+        log("inbound Xray custom dipertahankan; setup generik dilewati")
+    else:
+        setup_xray(n)
     setup_slowdns_service(n, a.dns.strip())
     setup_konverter()
     print("")
     print("Record NS yang harus dibuat manual di Cloudflare (DNS only/abu-abu):")
-    for ns in (n["hc_ns"], n["ft_ns"], n["ns1ft"], n["dnstt_ns"],
-               n["dnstt_vmess_ns"], n["dnstt_trojan_ns"]):
+    if custom_unit:
+        cfg = {}
+        try:
+            cfg = json.load(open(os.path.join(
+                NOOBZ_DIR, "slowdns-output.json")))
+        except Exception:
+            pass
+        ns_list = [cfg.get(k, "") for k in
+                   ("hc_ns", "surya_ns", "ft_ns", "dnstt_ns")]
+        ns_list.append(n["ns1ft"])
+    else:
+        ns_list = [n["hc_ns"], n["ft_ns"], n["ns1ft"], n["dnstt_ns"],
+                   n["dnstt_vmess_ns"], n["dnstt_trojan_ns"]]
+        if _read_text("/root/slowdns-surya/server.pub"):
+            ns_list.append(n["surya_ns"])
+    for ns in dict.fromkeys(ns for ns in ns_list if ns):
         print("  NS  %s  ->  %s" % (ns, host))
     print("A record %s -> IP VPS ini juga harus ada (abu-abu)." % host)
     return 0

@@ -18,14 +18,19 @@ def main():
         print("haproxy.cfg tidak ada, lewati")
         return 0
     s = open(CFG).read()
-    if (MARK in s and "be_slowdns_output" in s and "be_konverter" in s
+    if (MARK in s
+            and re.search(r"(?m)^backend be_slowdns_output\s*$", s)
+            and re.search(r"(?m)^backend be_konverter\s*$", s)
             and "(panel|slowdns|konverter)" in s):
         print("routing SlowDNS + konverter sudah terpasang")
         return 0
-    # fe_80/fe_443 (mode tcp) harus meneruskan /konverter juga ke
-    # dispatch http; pola bawaan panel hanya /panel (+ /slowdns).
-    s = re.sub(r"\(panel(?:\|slowdns)?\)\(\[\/\? \]\|\$\)",
-               "(panel|slowdns|konverter)([/? ]|$)", s)
+    # fe_80/fe_443 (mode tcp) harus meneruskan /slowdns + /konverter
+    # juga ke dispatch http. Pola bawaan panel bisa /panel([...]|$)
+    # atau /(panel|slowdns)([...]|$), tangani keduanya.
+    s = re.sub(r"/\(panel(?:\|slowdns)?\)(\(\[\/\? \]\|\$\))",
+               r"/(panel|slowdns|konverter)\1", s)
+    s = re.sub(r"/panel(\(\[\/\? \]\|\$\))",
+               r"/(panel|slowdns|konverter)\1", s)
     lines = s.splitlines()
     out, inserted = [], False
     for ln in lines:
@@ -35,8 +40,8 @@ def main():
             out.append(indent + "acl is_panel_html path /panel /panel/")
             out.append(indent + "acl is_slow path /slowdns")
             out.append(indent + "acl is_slow_path path_beg /slowdns/")
-            out.append(indent + "use_backend be_slowdns_output if is_slow_panel or is_panel_html or is_slow or is_slow_path")
             out.append(indent + "acl is_konverter path /konverter /konverter/")
+            out.append(indent + "use_backend be_slowdns_output if is_slow_panel or is_panel_html or is_slow or is_slow_path")
             out.append(indent + "use_backend be_konverter if is_konverter")
             inserted = True
         # acl/use_backend slowdns+konverter lama dibuang, diganti blok di atas
@@ -44,17 +49,19 @@ def main():
                 or "acl is_slow_panel" in ln or "acl is_panel_html" in ln
                 or "acl is_konverter" in ln
                 or "use_backend be_konverter" in ln
-                or ("use_backend be_slowdns_output" in ln and MARK not in ln)):
+                or "use_backend be_slowdns_output" in ln):
             continue
         out.append(ln)
     if not inserted:
         print("backend panel tidak ditemukan di haproxy.cfg, batal")
         return 1
     new = "\n".join(out) + "\n"
-    if "backend be_slowdns_output" not in new:
+    # Cek definisi backend di awal baris; substring polos akan
+    # tertipu baris use_backend yang baru disisipkan di atas.
+    if not re.search(r"(?m)^backend be_slowdns_output\s*$", new):
         new += ("\nbackend be_slowdns_output\n    mode http\n"
                 "    server slowdns_output 127.0.0.1:3001 check\n")
-    if "backend be_konverter" not in new:
+    if not re.search(r"(?m)^backend be_konverter\s*$", new):
         new += ("\nbackend be_konverter\n    mode http\n"
                 "    server nginx_konverter 127.0.0.1:8080 send-proxy-v2\n")
     # fe_80/fe_443 harus meneruskan /panel + /slowdns ke dispatch;

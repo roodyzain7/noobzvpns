@@ -52,15 +52,19 @@ watcher pasca-Start-Installation memasangnya lagi otomatis.
 
 SlowDNS satu panel: sesudah login panel, menu **SlowDNS** muncul di
 navigasi bawah panel (status SlowDNS, buat trial 1 hari, output akun
-lengkap WS + 1FTunnel + DNSTT VLESS type CAA
-(DNSTT VMess/Trojan tidak ditampilkan, DeemXray menolak import-nya;
-SlowDNS HC tidak ditampilkan, aplikasi HC menolak handshake binary
-kita),
-catatan anti-bengong + MTU, tombol Salin) tanpa login kedua, dan
-output SlowDNS/DNSTT sekalian tampil di modal **Configuration
-Links**. Routing HAProxy-nya dipasang `apply-haproxy-routing.py`
-(idempoten, dijalankan ulang tiap update otomatis 6 jam); halaman
-lama `/slowdns/` tetap ada sebagai cadangan.
+lengkap WS + SlowDNS HC + SlowDNS Surya + 1FTunnel + DNSTT VLESS
+type CAA, catatan anti-bengong + MTU, tombol Salin) tanpa login
+kedua, dan output SlowDNS/DNSTT sekalian tampil di modal
+**Configuration Links**. HC/Surya hanya tampil bila binary resmi
+loopback-nya memang terpasang (HC Type NULL, Surya Type Automatic +
+verifikasi SuryaVPN nyalakan; keduanya VLESS TCP 443). DNSTT
+VMess/Trojan tidak ditampilkan, DeemXray menolak import-nya.
+Nameserver, public key, dan path route dibaca dari unit SlowDNS
+live, jadi susunan custom seperti 109 (`slowdns-xq-test`,
+`slow-sg.*`, `/vless-ws`) tidak tertimpa pola generik. Routing
+HAProxy-nya dipasang `apply-haproxy-routing.py` (idempoten,
+dijalankan ulang tiap update otomatis 6 jam); halaman lama
+`/slowdns/` tetap ada sebagai cadangan.
 
 ---
 

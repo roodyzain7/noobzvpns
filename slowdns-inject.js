@@ -134,7 +134,7 @@ function injectModal() {
       .then(function (d) {
         // Modal sudah menampilkan link WS; di sini SlowDNS/DNSTT saja.
         var secs = (d.sections || []).filter(function (s) {
-          return /SlowDNS|HC |1FTunnel|DNSTT|Catatan/.test(s[0]);
+          return /SlowDNS|HC|Surya|1FTunnel|DNSTT|Catatan/.test(s[0]);
         });
         box.innerHTML = secs.map(sectionHtml).join("");
         bindCopy(box);
