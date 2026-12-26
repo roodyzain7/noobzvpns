@@ -1000,8 +1000,14 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 					// the cap or it is dropped alone.
 				} else if limit < 0 {
 					// Stash this packet to send in the next
-					// response.
-					ttConn.Stash(p, rec.ClientID)
+					// response. With parallel sendLoops the
+					// one-element stash may already be taken
+					// by another loop; then queue it as
+					// pending instead of losing the segment
+					// to a KCP retransmit.
+					if !ttConn.Stash(p, rec.ClientID) {
+						clients.addPending(rec.ClientID, [][]byte{p})
+					}
 					break
 				}
 				if int(uint16(len(p))) != len(p) {
@@ -1248,16 +1254,24 @@ func run(h *rzHandler, dnsConn net.PacketConn) error {
 	clients := newRzClients()
 	defer close(ch)
 
-	// We could run multiple copies of sendLoop; that would allow more time
-	// for each response to collect downstream data before being evicted by
-	// another response that needs to be sent.
-	go func() {
-		defer done()
-		err := sendLoop(dnsConn, h.mode, ttConn, ch, maxEncodedPayload, clients)
-		if err != nil {
-			log.Printf("sendLoop: %v", err)
-		}
-	}()
+	// Four parallel sendLoops (27 Dec 2026, 182 lemot): with one
+	// loop, a flood-polling client (~1250 qps on 182) evicted
+	// every response with the next query before downstream data
+	// could collect, so bundles went out empty or thin and the
+	// resolver path saturated on query count instead of bytes.
+	// Parallel loops each hold their query longer, filling
+	// fuller bundles per response. Shared state is already
+	// mutex-guarded (rzClients, rzConn.WriteTo, turbotunnel
+	// queues); KCP tolerates the response reordering.
+	for i := 0; i < 4; i++ {
+		go func() {
+			defer done()
+			err := sendLoop(dnsConn, h.mode, ttConn, ch, maxEncodedPayload, clients)
+			if err != nil {
+				log.Printf("sendLoop: %v", err)
+			}
+		}()
+	}
 
 	go func() {
 		defer done()
