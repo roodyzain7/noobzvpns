@@ -23,9 +23,14 @@ class SlowdnsOutput109Test(unittest.TestCase):
         base = Path(cls.tmp.name)
         systemd = base / "systemd"
         systemd.mkdir()
+        # Binary front + loopback harus ada+executable (rantai
+        # lengkap), kalau tidak output HC/Surya memang disembunyikan.
+        for stub in ("front-bin", "hc-bin", "surya-bin"):
+            (base / stub).write_text("#!/bin/sh\n")
+            (base / stub).chmod(0o755)
         (systemd / "slowdns-xq-test.service").write_text(
             "[Service]\n"
-            "ExecStart=/root/slowdns-1ftunnel/slowdns-roodyzain -udp :53 "
+            "ExecStart=%s -udp :53 " % (base / "front-bin") +
             "-privkey-file /etc/slowdns-xq-test/key "
             "-hc-domain slow.sg.example.id "
             "-hc-privkey-file /root/slowdns/server.key "
@@ -39,13 +44,15 @@ class SlowdnsOutput109Test(unittest.TestCase):
             "-dnstt-forward 127.0.0.1:5302 "
             "ns1ft-sg.example.id 127.0.0.1:2222\n")
         (systemd / "slowdns-hc-loopback.service").write_text(
-            "[Service]\nExecStart=/root/slowdns/slowdns "
+            "[Service]\nExecStart=%s "
             "-udp 127.0.0.1:5301 -privkey-file %s "
-            "slow.sg.example.id 127.0.0.1:2222\n" % (base / "hc.key"))
+            "slow.sg.example.id 127.0.0.1:2222\n"
+            % (base / "hc-bin", base / "hc.key"))
         (systemd / "slowdns-surya-loopback.service").write_text(
-            "[Service]\nExecStart=/root/slowdns-surya/slowdns "
+            "[Service]\nExecStart=%s "
             "-udp 127.0.0.1:5302 -privkey-file %s "
-            "surya.sg.example.id 127.0.0.1:2222\n" % (base / "surya.key"))
+            "surya.sg.example.id 127.0.0.1:2222\n"
+            % (base / "surya-bin", base / "surya.key"))
         (base / "hc.pub").write_text("a" * 64 + "\n")
         (base / "surya.pub").write_text("b" * 64 + "\n")
         (base / "ft.pub").write_text("c" * 64 + "\n")
@@ -132,6 +139,196 @@ class SlowdnsOutput109Test(unittest.TestCase):
         self.assertIn("HC|Surya|1FTunnel", self.output.INJECT_JS)
         inject = (ROOT / "slowdns-inject.js").read_text()
         self.assertIn("HC|Surya|1FTunnel", inject)
+
+
+class SlowdnsTanpaLoopbackTest(unittest.TestCase):
+    """HC/Surya tidak boleh tampil tanpa rantai loopback lengkap."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.systemd = self.base / "systemd"
+        self.systemd.mkdir()
+        self.front = self.base / "front-bin"
+        self.front.write_text("#!/bin/sh\n")
+        self.front.chmod(0o755)
+        self.saved = {k: os.environ.get(k) for k in
+                      ("RZ_SYSTEMD_DIR", "SLOWDNS_OUTPUT_CONFIG",
+                       "RZ_SLOWDNS_1FT_PUBKEY_FILE")}
+        os.environ["RZ_SYSTEMD_DIR"] = str(self.systemd)
+        cfg = self.base / "slowdns-output.json"
+        cfg.write_text(json.dumps({
+            "host": "panel.example.id", "dns": "203.0.113.10",
+            # Config lama mengklaim HC/Surya; tanpa loopback harus kalah.
+            "hc_ns": "slow.panel.example.id", "hc_key": "a" * 64,
+            "surya_ns": "surya.panel.example.id", "surya_key": "b" * 64,
+            "ft_ns": "x1ft-panel.example.id", "ft_key": "c" * 64,
+            "dnstt_ns": "dnstt.panel.example.id"}))
+        os.environ["SLOWDNS_OUTPUT_CONFIG"] = str(cfg)
+        self.output = load_module("slowdns_output_noloop",
+                                  "slowdns-output.py")
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def write_front(self, extra=""):
+        (self.systemd / "slowdns-roodyzain.service").write_text(
+            "[Service]\nExecStart=%s -udp :53 "
+            "-hc-domain slow.panel.example.id %s"
+            "-xray-domain x1ft-panel.example.id "
+            "-xray-route /vless=127.0.0.1:10090 "
+            "-dnstt-domain dnstt.panel.example.id "
+            "-dnstt-forward 127.0.0.1:5353 "
+            "-dnstt-domain surya.panel.example.id "
+            "-dnstt-forward 127.0.0.1:5302 "
+            "ns1ft-panel.example.id 127.0.0.1:2222\n"
+            % (self.front, extra))
+
+    def test_tanpa_loopback_hc_surya_sembunyi(self):
+        self.write_front("-hc-forward 127.0.0.1:5301 ")
+        cfg = self.output.discover_config(self.output.load_config())
+        self.assertEqual(cfg["hc_ns"], "")
+        self.assertEqual(cfg["hc_key"], "")
+        self.assertEqual(cfg["surya_ns"], "")
+        self.assertEqual(cfg["surya_key"], "")
+        self.assertEqual(cfg["dnstt_ns"], "dnstt.panel.example.id")
+
+    def test_unit_loopback_tanpa_binary_tetap_sembunyi(self):
+        self.write_front("-hc-forward 127.0.0.1:5301 ")
+        for name, port in (("slowdns-hc-loopback", 5301),
+                           ("slowdns-surya-loopback", 5302)):
+            (self.systemd / (name + ".service")).write_text(
+                "[Service]\nExecStart=%s -udp 127.0.0.1:%d "
+                "slow.panel.example.id 127.0.0.1:2222\n"
+                % (self.base / "binary-hilang", port))
+        cfg = self.output.discover_config(self.output.load_config())
+        self.assertEqual(cfg["hc_ns"], "")
+        self.assertEqual(cfg["surya_ns"], "")
+
+    def test_loopback_tanpa_forward_tetap_sembunyi(self):
+        self.write_front()  # tanpa -hc-forward
+        hc_bin = self.base / "hc-bin"
+        hc_bin.write_text("#!/bin/sh\n")
+        hc_bin.chmod(0o755)
+        (self.systemd / "slowdns-hc-loopback.service").write_text(
+            "[Service]\nExecStart=%s -udp 127.0.0.1:5301 "
+            "slow.panel.example.id 127.0.0.1:2222\n" % hc_bin)
+        cfg = self.output.discover_config(self.output.load_config())
+        self.assertEqual(cfg["hc_ns"], "")
+
+
+class SetupSlowdnsMockTest(unittest.TestCase):
+    """Regresi setup: .pub yatim, sslh lama, tuning persisten."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        for d in ("systemd", "noobz", "sysctl", "default"):
+            (self.base / d).mkdir()
+        self.saved = dict(os.environ)
+        os.environ.update({
+            "RZ_SYSTEMD_DIR": str(self.base / "systemd"),
+            "RZ_NOOBZ_DIR": str(self.base / "noobz"),
+            "RZ_SYSCTL_DIR": str(self.base / "sysctl"),
+            "RZ_SSLH_DEFAULT": str(self.base / "default" / "sslh"),
+            "RZ_XRAY_CONFIG": str(self.base / "xray.json"),
+            "RZ_NGINX_CONF": str(self.base / "nginx.conf"),
+            "RZ_KONVERTER_SRC": str(self.base / "konverter.html"),
+            "RZ_KONVERTER_DIR": str(self.base / "konverter"),
+            "RZ_NO_SYSTEMCTL": "1",
+        })
+        # Binary stub yang akan menimpa .pub bila dipanggil gen-key.
+        stub = self.base / "slowdns-roodyzain"
+        stub.write_text(
+            "#!/bin/sh\n"
+            "while [ $# -gt 0 ]; do case \"$1\" in\n"
+            " -privkey-file) echo priv-baru > \"$2\"; shift 2;;\n"
+            " -pubkey-file) echo pub-baru > \"$2\"; shift 2;;\n"
+            " *) shift;; esac; done\n")
+        stub.chmod(0o755)
+        os.environ["RZ_SLOWDNS_BIN"] = str(stub)
+        self.setup = load_module("setup_slowdns_mock", "setup-slowdns.py")
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.saved)
+        self.tmp.cleanup()
+
+    def test_pub_yatim_tidak_tertimpa(self):
+        keydir = self.base / "noobz" / "slowdns-keys"
+        keydir.mkdir(parents=True)
+        (keydir / "x1ft.pub").write_text("pub-lama\n")
+        result = self.setup.ensure_key(str(keydir / "x1ft.key"))
+        self.assertEqual(result, "")
+        self.assertEqual((keydir / "x1ft.pub").read_text(), "pub-lama\n")
+        self.assertFalse((keydir / "x1ft.key").exists())
+
+    def test_keypair_baru_dan_tetap(self):
+        keydir = self.base / "noobz" / "slowdns-keys"
+        key = str(keydir / "x1ft.key")
+        self.assertEqual(self.setup.ensure_key(key), "pub-baru")
+        self.assertEqual(self.setup.ensure_key(key), "pub-baru")
+        self.assertEqual((keydir / "x1ft.pub").read_text(), "pub-baru\n")
+
+    def test_sslh_tanpa_http_dibetulkan_dengan_backup(self):
+        sslh = self.base / "default" / "sslh"
+        sslh.write_text('RUN=yes\nDAEMON_OPTS="--user sslh '
+                        '--listen 127.0.0.1:2222 --ssh 127.0.0.1:22 '
+                        '--anyprot 127.0.0.1:10089"\n')
+        self.assertTrue(self.setup.fix_sslh())
+        fixed = sslh.read_text()
+        self.assertIn("--http 127.0.0.1:80", fixed)
+        backups = list((self.base / "default").glob("sslh.bak-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertNotIn("--http", backups[0].read_text())
+        # Idempoten: panggilan kedua tidak mengubah/backup lagi.
+        self.assertTrue(self.setup.fix_sslh())
+        self.assertEqual(
+            len(list((self.base / "default").glob("sslh.bak-*"))), 1)
+
+    def test_sslh_unit_langsung_tanpa_http_dibetulkan(self):
+        unit = self.base / "systemd" / "sslh.service"
+        unit.write_text("[Service]\nExecStart=/usr/sbin/sslh "
+                        "--listen 127.0.0.1:2222 --ssh 127.0.0.1:22 "
+                        "--anyprot 127.0.0.1:10089\n")
+        self.assertTrue(self.setup.fix_sslh())
+        self.assertIn("--http 127.0.0.1:80", unit.read_text())
+        self.assertEqual(
+            len(list((self.base / "systemd").glob("sslh.service.bak-*"))), 1)
+
+    def test_tuning_buffer_conntrack_notrack_persisten(self):
+        self.assertTrue(self.setup.apply_network_tuning())
+        buf = (self.base / "sysctl"
+               / "zz-roodyzain-udp-buffer.conf").read_text()
+        self.assertIn("net.core.rmem_max=212992", buf)
+        self.assertIn("net.core.wmem_max=212992", buf)
+        con = (self.base / "sysctl"
+               / "zz-roodyzain-conntrack.conf").read_text()
+        self.assertIn("net.netfilter.nf_conntrack_max=262144", con)
+        unit = (self.base / "systemd"
+                / "roodyzain-notrack-udp53.service").read_text()
+        self.assertIn("NOTRACK", unit)
+        self.assertIn("--dport 53", unit)
+        self.assertFalse(self.setup.apply_network_tuning())
+
+    def test_unit_generik_tanpa_loopback_tanpa_hc_surya(self):
+        n = self.setup.names("panel.example.id")
+        self.setup.setup_slowdns_service(n, "203.0.113.10")
+        unit = (self.base / "systemd"
+                / "slowdns-roodyzain.service").read_text()
+        self.assertNotIn("-hc-forward", unit)
+        self.assertNotIn("5302", unit)
+        self.assertIn("-dnstt-forward 127.0.0.1:5353", unit)
+        cfg = json.loads((self.base / "noobz"
+                          / "slowdns-output.json").read_text())
+        self.assertEqual(cfg["hc_ns"], "")
+        self.assertEqual(cfg["surya_ns"], "")
+        self.assertEqual(cfg["ft_ns"], "x1ft-panel.example.id")
 
 
 if __name__ == "__main__":

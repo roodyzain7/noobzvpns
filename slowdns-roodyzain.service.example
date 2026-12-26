@@ -1,16 +1,24 @@
 [Unit]
-Description=ROODYZAIN SlowDNS gabungan HC + 1FTunnel + DNSTT DeemXray
+Description=ROODYZAIN SlowDNS front 1FTunnel + DNSTT DeemXray (HC/Surya loopback opsional)
 After=network.target
 
 [Service]
 Type=simple
 # Ganti domain + path kunci sesuai VPS ini (lihat slowdns-roodyzain/README.md).
 # Kunci dibuat dengan: slowdns-roodyzain -gen-key (cek -h untuk flag persisnya)
+# File .key/.pub yang sudah ada JANGAN ditimpa (pubkey berubah).
+#
+# HC dan Surya adalah binary tertutup loopback yang TIDAK dibundel
+# repo ini. Instalasi fresh belum punya HC/Surya. Pasangan forward
+# di bawah hanya boleh ditambahkan ke ExecStart (sebelum argumen
+# nameserver positional) bila unit loopback + binary-nya benar-benar
+# sudah dipasang manual; tanpa itu output/NS HC/Surya tidak tampil:
+#   -hc-domain slow.panel.example.com -hc-forward 127.0.0.1:5301
+#   -dnstt-domain surya.panel.example.com -dnstt-forward 127.0.0.1:5302
+# Buffer UDP wajib cap 416KB (sysctl 212992) + conntrack 262144 +
+# NOTRACK UDP 53; setup-slowdns.py/update memasangnya persisten.
 ExecStart=/usr/local/bin/slowdns-roodyzain -udp :53 -mtu 1232 \
-  -privkey-file /etc/slowdns/ns1ft.key \
-  -hc-domain slow.panel.example.com \
-  -hc-privkey-file /etc/slowdns/hc.key \
-  -hc-upstream 127.0.0.1:2222 \
+  -privkey-file /etc/slowdns/x1ft.key \
   -xray-domain x1ft-panel.example.com \
   -xray-privkey-file /etc/slowdns/x1ft.key \
   -xray-route /vless=127.0.0.1:10090,/vmess=127.0.0.1:10091,/trojan=127.0.0.1:10092 \
@@ -23,7 +31,7 @@ ExecStart=/usr/local/bin/slowdns-roodyzain -udp :53 -mtu 1232 \
   ns1ft-panel.example.com 127.0.0.1:2222
 Restart=always
 RestartSec=5
-LimitNOFILE=65535
+LimitNOFILE=1048576
 
 [Install]
 WantedBy=multi-user.target

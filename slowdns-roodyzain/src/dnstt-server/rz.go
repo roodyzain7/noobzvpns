@@ -60,18 +60,44 @@ func modeQTypes(mode string) map[uint16]bool {
 	}
 }
 
-// payloadLimit caps downstream payload bytes for a QTYPE so the whole
-// response stays within the MTU. Name-carrying types are small.
-func payloadLimit(qtype uint16, maxEncoded int) int {
+// payloadLimitFor caps downstream payload bytes for a QTYPE so the
+// whole response stays within the adaptive allowed size, using the
+// actual question wire length of this query. The old limit assumed
+// a worst-case 255-byte question name (computeMaxEncodedPayload),
+// so with a real ~150-byte name every response was underfilled by
+// ~100 bytes at 1232 and ~50% at 512 — sustained downstream
+// (streaming video) paid that on every poll (25 Dec 2026).
+// sendLoop still trims the bundle to the exact cap, so a slight
+// overestimate here costs nothing; underestimate is the waste.
+func payloadLimitFor(qtype uint16, allowed, questionWire int) int {
+	// header 12 + question + answer RR header 12 (compression
+	// pointer) + OPT 11 + slack for encoding length bytes.
+	room := allowed - 12 - questionWire - 12 - 11 - 8
+	if room < 64 {
+		room = 64
+	}
 	switch qtype {
 	case rrA:
-		return 64
+		// 4 payload bytes per 16 wire bytes (one RR each).
+		return room / 4
 	case rrAAAA:
-		return 256
-	case rrNS, rrCNAME, rrMX, rrSRV:
-		return 150
-	default:
-		return maxEncoded
+		// 16 payload bytes per 28 wire bytes.
+		return room * 16 / 28
+	case rrNS, rrCNAME:
+		// base32 name encoding: 5 payload per 8 chars + suffix.
+		return room*5/8 - 16
+	case rrMX:
+		return room*5/8 - 18
+	case rrSRV:
+		return room*5/8 - 22
+	case rrDNSKEY:
+		return room - 21
+	case rrSVCB, rrHTTPS:
+		return room - 8
+	case rrTXT:
+		return room - room/255 - 1
+	default: // rrNULL and anything else: raw payload
+		return room
 	}
 }
 
@@ -237,8 +263,11 @@ var dupSweepOnce sync.Once
 
 // dupSweepLoop forgets expired entries: completed ones after their
 // replay window, incomplete ones (upstream never answered) after
-// 10 s so a later retry is handled again instead of being
-// swallowed as a duplicate forever.
+// 4 s so a later retry is handled again instead of being
+// swallowed as a duplicate. Windows stay short: resolver copies
+// arrive within a second or two, while a long replay window can
+// answer a reused ID+qname poll with a stale response and starve
+// downstream delivery for its whole duration.
 func dupSweepLoop() {
 	for {
 		time.Sleep(5 * time.Second)
@@ -246,7 +275,7 @@ func dupSweepLoop() {
 		dupCache.Lock()
 		for k, e := range dupCache.m {
 			if (e.done && now.After(e.expiry)) ||
-				(!e.done && now.Sub(e.created) > 10*time.Second) {
+				(!e.done && now.Sub(e.created) > 4*time.Second) {
 				delete(dupCache.m, k)
 			}
 		}
@@ -321,7 +350,7 @@ func dupComplete(real net.PacketConn, mu *sync.Mutex, buf []byte) {
 	}
 	e.done = true
 	e.resp = append([]byte(nil), buf...)
-	e.expiry = time.Now().Add(15 * time.Second)
+	e.expiry = time.Now().Add(4 * time.Second)
 	waiters := e.waiters
 	e.waiters = nil
 	dupCache.Unlock()
@@ -359,7 +388,23 @@ func capture(dir string, addr net.Addr, buf []byte) {
 // demuxLoop reads the real UDP socket and routes each DNS packet to
 // the handler whose domain is the longest suffix of the QNAME.
 // Forward handlers relay raw to their UDP target and back.
+// Four concurrent readers drain the socket: with one reader the
+// 416 KB kernel buffer overflowed under resolver query bursts
+// (4.27M socket drops in ~8 h on noob, 87k on 233, 26 Dec 2026)
+// while CPU sat idle, losing KCP segments en masse. Draining
+// faster beats a bigger buffer, which only queues stale queries
+// (the 4 MB buffer felt heavier on the phone, 22 Dec 2026).
+// net.UDPConn ReadFrom is safe for concurrent use; KCP tolerates
+// the slight query reordering.
 func demuxLoop(real net.PacketConn, handlers []*rzHandler, mu *sync.Mutex) error {
+	errCh := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		go func() { errCh <- demuxWorker(real, handlers, mu) }()
+	}
+	return <-errCh
+}
+
+func demuxWorker(real net.PacketConn, handlers []*rzHandler, mu *sync.Mutex) error {
 	for {
 		buf := make([]byte, 4096)
 		n, addr, err := real.ReadFrom(buf)
@@ -413,14 +458,25 @@ func demuxLoop(real net.PacketConn, handlers []*rzHandler, mu *sync.Mutex) error
 // rotate their source port per query, so a session per client
 // address is usually used once; with a 64 KB read buffer and a
 // 180 s idle timeout, thousands of one-shot sessions accumulated
-// to over 1 GB RSS in two hours on noob (23 Dec 2026). Now: small
-// buffer (DNSTT responses are at most ~1232 bytes), 60 s idle,
-// and a hard cap with oldest-first eviction. An evicted session
-// only loses a late response; the client retries with a new query.
+// to over 1 GB RSS in two hours on noob (23 Dec 2026).
+//
+// But the cap must not evict a session whose response has not come
+// back yet: the HC loopback holds a poll query up to ~1 s waiting
+// for downstream data, and at HC query rates a 1024 cap with 60 s
+// idle stayed permanently full on noob (1012 sockets, 25 Dec
+// 2026), so every new query evicted a seconds-old session and
+// dropped its pending response — the HC client saw fast timeouts
+// and the session died with EOF within minutes. Now: cap 4096,
+// 15 s idle (a one-shot session is dead weight after its response;
+// the tunnel is keyed by ClientID, not source address, so a later
+// query from the same address just opens a fresh session), and
+// eviction skips sessions with a response still pending, growing
+// past the cap up to a hard cap before dropping a pending one.
 const (
-	fwdSessionsMax = 1024
-	fwdIdleTimeout = 60 * time.Second
-	fwdRespBufSize = 4096
+	fwdSessionsMax     = 4096
+	fwdSessionsHardMax = 8192
+	fwdIdleTimeout     = 15 * time.Second
+	fwdRespBufSize     = 4096
 )
 
 type fwdConn interface {
@@ -433,6 +489,9 @@ type fwdConn interface {
 type fwdSession struct {
 	conn     fwdConn
 	lastUsed time.Time
+	// pending counts queries written whose response has not been
+	// read back yet. Guarded by fwdSessions.Lock.
+	pending int
 }
 
 var fwdSessions = struct {
@@ -478,8 +537,16 @@ func fwdGet(key, target string, now time.Time) (*fwdSession, bool, []fwdConn, er
 	for len(fwdSessions.m) > fwdSessionsMax {
 		oldestKey := ""
 		var oldest *fwdSession
+		oldestPendingKey := ""
+		var oldestPending *fwdSession
 		for k, s := range fwdSessions.m {
 			if k == key {
+				continue
+			}
+			if s.pending > 0 {
+				if oldestPending == nil || s.lastUsed.Before(oldestPending.lastUsed) {
+					oldestPendingKey, oldestPending = k, s
+				}
 				continue
 			}
 			if oldest == nil || s.lastUsed.Before(oldest.lastUsed) {
@@ -487,7 +554,13 @@ func fwdGet(key, target string, now time.Time) (*fwdSession, bool, []fwdConn, er
 			}
 		}
 		if oldest == nil {
-			break
+			// Every session is still waiting for its response.
+			// Grow past the cap rather than drop a pending
+			// response; only the hard cap forces eviction.
+			if len(fwdSessions.m) <= fwdSessionsHardMax || oldestPending == nil {
+				break
+			}
+			oldestKey, oldest = oldestPendingKey, oldestPending
 		}
 		delete(fwdSessions.m, oldestKey)
 		evicted = append(evicted, oldest.conn)
@@ -526,6 +599,9 @@ func forwardUDP(real net.PacketConn, mu *sync.Mutex, target string, buf []byte, 
 				}
 				fwdSessions.Lock()
 				sess.lastUsed = time.Now()
+				if sess.pending > 0 {
+					sess.pending--
+				}
 				fwdSessions.Unlock()
 				capture("out", addr, resp[:n])
 				mu.Lock()
@@ -537,7 +613,17 @@ func forwardUDP(real net.PacketConn, mu *sync.Mutex, target string, buf []byte, 
 			}
 		}(sess, addr, key)
 	}
-	sess.conn.Write(buf)
+	fwdSessions.Lock()
+	sess.pending++
+	sess.lastUsed = time.Now()
+	fwdSessions.Unlock()
+	if _, err := sess.conn.Write(buf); err != nil {
+		fwdSessions.Lock()
+		if sess.pending > 0 {
+			sess.pending--
+		}
+		fwdSessions.Unlock()
+	}
 }
 
 // routeUpstream picks the TCP upstream for a stream. With xray routes

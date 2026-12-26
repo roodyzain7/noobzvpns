@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net"
 	"sync"
 	"testing"
 	"time"
 
 	"www.bamsoftware.com/git/dnstt.git/dns"
+	"www.bamsoftware.com/git/dnstt.git/turbotunnel"
 )
 
 func TestEncodeAnswer(t *testing.T) {
@@ -211,5 +213,216 @@ func TestFwdSessionsCap(t *testing.T) {
 	}
 	if len(firstEvicted) != 1 {
 		t.Fatalf("expected 1 eviction at cap, got %d", len(firstEvicted))
+	}
+}
+
+// Eviction must skip a session whose response is still pending:
+// dropping it loses the HC poll response and the client times out
+// (noob, 25 Dec 2026). The next-oldest idle session goes instead.
+func TestFwdEvictionSkipsPending(t *testing.T) {
+	oldDial := fwdDial
+	fwdDial = func(target string) (fwdConn, error) { return &fakeFwdConn{}, nil }
+	defer func() { fwdDial = oldDial }()
+	fwdSessions.Lock()
+	saved := fwdSessions.m
+	fwdSessions.m = make(map[string]*fwdSession)
+	fwdSessions.Unlock()
+	defer func() {
+		fwdSessions.Lock()
+		fwdSessions.m = saved
+		fwdSessions.Unlock()
+	}()
+
+	now := time.Now()
+	keys := make([]string, 0, fwdSessionsMax)
+	for i := 0; i < fwdSessionsMax; i++ {
+		key := net.JoinHostPort("192.0.2.1", string(rune(10000+i))) + "->127.0.0.1:5353"
+		keys = append(keys, key)
+		fwdSessions.Lock()
+		_, _, _, err := fwdGet(key, "127.0.0.1:5353", now.Add(time.Duration(i)*time.Second))
+		fwdSessions.Unlock()
+		if err != nil {
+			t.Fatalf("session %d: %v", i, err)
+		}
+	}
+	// Oldest session is still waiting for its response.
+	fwdSessions.Lock()
+	fwdSessions.m[keys[0]].pending = 1
+	_, _, evicted, err := fwdGet("192.0.2.2:1->127.0.0.1:5353", "127.0.0.1:5353", now.Add(time.Hour))
+	_, oldestAlive := fwdSessions.m[keys[0]]
+	_, secondAlive := fwdSessions.m[keys[1]]
+	fwdSessions.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evicted) != 1 {
+		t.Fatalf("expected 1 eviction, got %d", len(evicted))
+	}
+	if !oldestAlive {
+		t.Fatal("pending session was evicted")
+	}
+	if secondAlive {
+		t.Fatal("oldest idle session should have been evicted")
+	}
+}
+
+// A falsely proven large response size must decay back to 512 on
+// repeated stalls, never lock the session into a blackhole.
+func TestDecayOnStall(t *testing.T) {
+	now := time.Now()
+	st := &rzClientState{allowed: 1232, proven: 1232, lastSent: 1232, lastProgress: now.Add(-time.Second)}
+	if decayOnStall(st, now) {
+		t.Fatal("no decay while ACKs are progressing")
+	}
+	// Repeated stalls decay gently: 7/8, 3/4, 2/3, then floor.
+	for _, want := range []int{1078, 808, 538, 512} {
+		now = now.Add(4 * time.Second)
+		st.lastProgress = now.Add(-6 * time.Second)
+		if !decayOnStall(st, now) || st.allowed != want || st.proven != want-growthStep {
+			t.Fatalf("decay: allowed=%d proven=%d want %d", st.allowed, st.proven, want)
+		}
+	}
+	st.lastProgress = now.Add(-time.Minute)
+	if decayOnStall(st, now) {
+		t.Fatal("no decay below 512")
+	}
+}
+
+func TestCapAllowedEDNS(t *testing.T) {
+	if got := capAllowed(1232, 512); got != 512 {
+		t.Fatalf("no-EDNS cap: got %d want 512", got)
+	}
+	if got := capAllowed(1232, 4096); got != 1232 {
+		t.Fatalf("large EDNS: got %d want 1232", got)
+	}
+	if got := capAllowed(512, 1232); got != 512 {
+		t.Fatalf("adaptive below EDNS: got %d want 512", got)
+	}
+}
+
+// responseFor reports the advertised payload size: 512 without
+// EDNS, the EDNS class with it.
+func TestResponseForPayloadSize(t *testing.T) {
+	domain, _ := dns.ParseName("x1ft.example")
+	name, _ := dns.ParseName("aaaa.x1ft.example")
+	q := &dns.Message{ID: 1, Question: []dns.Question{{Name: name, Type: rrTXT, Class: 1}}}
+	if _, _, ps := responseFor(q, domain, "1f"); ps != 512 {
+		t.Fatalf("without EDNS: got %d want 512", ps)
+	}
+	q.Additional = []dns.RR{{Name: dns.Name{}, Type: dns.RRTypeOPT, Class: 1232}}
+	if _, _, ps := responseFor(q, domain, "1f"); ps != 1232 {
+		t.Fatalf("with EDNS: got %d want 1232", ps)
+	}
+}
+
+// Streaming fix (25 Dec 2026): payload limit uses the actual
+// question length, so a typical ~150-byte name packs far more
+// per response than the old worst-case-255 limit, especially at
+// the 512 floor.
+func TestPayloadLimitFor(t *testing.T) {
+	if got := payloadLimitFor(rrSVCB, 1232, 150); got < 950 {
+		t.Errorf("SVCB 1232 q150: got %d, want >=950", got)
+	}
+	if got := payloadLimitFor(rrSVCB, 512, 150); got < 300 {
+		t.Errorf("SVCB 512 q150: got %d, want >=300", got)
+	}
+	if got := payloadLimitFor(rrSVCB, 1232, 259); got >= payloadLimitFor(rrSVCB, 1232, 150) {
+		t.Errorf("longer question must pack less, got %d", got)
+	}
+	if got := payloadLimitFor(rrAAAA, 1232, 150); got <= 256 {
+		t.Errorf("AAAA cap should exceed old fixed 256, got %d", got)
+	}
+	if got := payloadLimitFor(rrA, 1232, 150); got <= 64 {
+		t.Errorf("A cap should exceed old fixed 64, got %d", got)
+	}
+}
+
+// Overflowed bundles trim from the end and keep order, instead
+// of being answered empty with every segment lost.
+func TestTrimBundle(t *testing.T) {
+	pkts := [][]byte{{1}, {2}, {3}, {4}}
+	wireLen := func(p [][]byte) int { return 100 + 200*len(p) }
+	kept, dropped := trimBundle(pkts, 512, wireLen)
+	if len(kept) != 2 || len(dropped) != 2 || dropped[0][0] != 3 || dropped[1][0] != 4 {
+		t.Fatalf("kept %v dropped %v", kept, dropped)
+	}
+	kept, dropped = trimBundle(pkts[:1], 512, wireLen)
+	if len(kept) != 1 || len(dropped) != 0 {
+		t.Fatalf("single packet must be kept, kept %v dropped %v", kept, dropped)
+	}
+	kept, dropped = trimBundle(pkts, 2000, wireLen)
+	if len(kept) != 4 || len(dropped) != 0 {
+		t.Fatalf("fitting bundle must stay whole, kept %v dropped %v", kept, dropped)
+	}
+}
+
+// Size proof: a dropped large response must not be proven by a
+// later small retransmit unblocking una (ping jalan, internet
+// mati oscillation, 25 Dec 2026), and probation after a decay
+// must cap regrowth.
+func TestSizeProofAndProbation(t *testing.T) {
+	kcpPkt := func(cmd byte, sn, una uint32) []byte {
+		p := make([]byte, 24)
+		p[4] = cmd
+		binary.LittleEndian.PutUint32(p[12:16], sn)
+		binary.LittleEndian.PutUint32(p[16:20], una)
+		return p
+	}
+	clients := newRzClients()
+	var id turbotunnel.ClientID
+	copy(id[:], "testclient")
+	st := clients.get(id)
+	// Large response carrying sn 10 dropped by resolver; small
+	// retransmit of sn 10 (512 bytes) gets through, una -> 11.
+	clients.recordSent(id, [][]byte{kcpPkt(81, 10, 0)}, 1232)
+	clients.recordSent(id, [][]byte{kcpPkt(81, 10, 0)}, 512)
+	clients.noteUna(id, kcpPkt(82, 0, 10)) // init
+	clients.noteUna(id, kcpPkt(82, 0, 11))
+	if st.proven != 512 {
+		t.Fatalf("proven=%d, want 512 (small retransmit must not prove 1232)", st.proven)
+	}
+	if st.allowed > 512+growthStep {
+		t.Fatalf("allowed=%d regrew past proven+growthStep", st.allowed)
+	}
+	// A genuinely delivered large response does prove its size.
+	clients.recordSent(id, [][]byte{kcpPkt(81, 11, 0)}, 1100)
+	clients.noteUna(id, kcpPkt(82, 0, 12))
+	if st.proven != 1100 {
+		t.Fatalf("proven=%d, want 1100", st.proven)
+	}
+	// After a decay, probation caps regrowth even if una advances.
+	st.allowed, st.proven = 1232, 1232
+	st.lastProgress = time.Now().Add(-6 * time.Second)
+	if !decayOnStall(st, time.Now()) || st.allowed != 1078 {
+		t.Fatalf("decay allowed=%d, want 1078", st.allowed)
+	}
+	clients.recordSent(id, [][]byte{kcpPkt(81, 12, 0)}, 900)
+	clients.noteUna(id, kcpPkt(82, 0, 13))
+	if st.allowed > 1078 {
+		t.Fatalf("allowed=%d regrew during probation, want <=1078", st.allowed)
+	}
+	// Regression 26 Dec 2026: after a decay, a ping-sized
+	// retransmit advancing una must not restore 1232, and stall
+	// history must not be forgiven by that small progress.
+	st.allowed, st.proven, st.stalls = 1232, 1040, 0
+	st.lastProgress = time.Now().Add(-6 * time.Second)
+	st.lastDecay = time.Time{}
+	if !decayOnStall(st, time.Now()) || st.allowed != 1078 {
+		t.Fatalf("decay allowed=%d, want 1078", st.allowed)
+	}
+	clients.recordSent(id, [][]byte{kcpPkt(81, 13, 0)}, 512)
+	clients.noteUna(id, kcpPkt(82, 0, 14))
+	if st.proven != 512 || st.allowed > 512+growthStep {
+		t.Fatalf("ping ACK restored size: proven=%d allowed=%d", st.proven, st.allowed)
+	}
+	if st.stalls != 1 {
+		t.Fatalf("stalls=%d, want 1 (not forgiven by ping)", st.stalls)
+	}
+	// Stale state resets to fresh-session size.
+	st.lastSeen = time.Now().Add(-2 * time.Minute)
+	st.allowed, st.proven = 1232, 1040
+	clients.get(id)
+	if st.allowed != 512 {
+		t.Fatalf("stale allowed=%d, want 512", st.allowed)
 	}
 }

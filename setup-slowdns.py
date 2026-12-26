@@ -8,15 +8,27 @@
 #      mux 10089, DNSTT 5353-5355; vless-dnstt bawaan panel dipindah
 #      dari UDP 53 ke 127.0.0.1:5353), client disinkron dari akun ada.
 #      Backup + validasi config dulu, restart xray hanya bila berubah.
-#   2. kunci HC + 1FTunnel dibuat bila belum ada (tidak pernah ditimpa).
+#   2. kunci 1FTunnel dibuat bila belum ada; file .key/.pub yang
+#      sudah ada (termasuk .pub yatim) tidak pernah ditimpa, jadi
+#      pubkey/nameserver tetap saat reinstall/update.
 #   3. /etc/noobzvpns/slowdns-output.json dibuat bila belum ada; bila
 #      domain diganti, host/NS/DNS di config ikut domain baru (kunci
-#      public yang sudah ada dipertahankan).
-#   4. unit slowdns-roodyzain + sslh 127.0.0.1:2222, enable + restart;
-#      unit ditulis ulang bila domainnya berubah (kunci tidak ditimpa).
-#   5. konverter /konverter/ (file + location nginx; routing HAProxy
+#      public yang sudah ada dipertahankan). Backup sebelum ubah
+#      config/unit/sslh.
+#   4. unit slowdns-roodyzain + sslh 127.0.0.1:2222 (--http
+#      127.0.0.1:80 wajib untuk HC VMess/Trojan WS; config sslh lama
+#      tanpa --http dibetulkan), enable + restart + verifikasi.
+#      HC/Surya adalah binary tertutup loopback (5301/5302) yang
+#      TIDAK dibundel repo: forward + output + NS HC/Surya hanya
+#      dipasang/dicetak bila rantai loopback lengkap (forward di
+#      unit front + unit loopback + binary executable). Instalasi
+#      fresh belum punya HC/Surya sampai dipasang manual.
+#   5. buffer UDP cap 416KB (sysctl 212992) + conntrack 262144 +
+#      NOTRACK UDP 53 persisten, atau peringatan jujur bila gagal.
+#   6. konverter /konverter/ (file + location nginx; routing HAProxy
 #      dipasang apply-haproxy-routing.py).
-# Record NS Cloudflare tetap manual; daftarnya dicetak di akhir.
+# Record NS Cloudflare tetap manual; hanya NS yang benar-benar
+# aktif/terpasang yang dicetak di akhir.
 import argparse, copy, json, os, re, shlex, shutil, subprocess, sys, time
 
 def env(name, default):
@@ -30,6 +42,7 @@ KONVERTER_SRC = env("RZ_KONVERTER_SRC", "/usr/local/share/roodyzain/konverter.ht
 KONVERTER_DIR = env("RZ_KONVERTER_DIR", "/var/www/html/konverter")
 NGINX_CONF = env("RZ_NGINX_CONF", "/etc/nginx/conf.d/xray.conf")
 SSLH_DEFAULT = env("RZ_SSLH_DEFAULT", "/etc/default/sslh")
+SYSCTL_DIR = env("RZ_SYSCTL_DIR", "/etc/sysctl.d")
 
 def log(*a):
     print("[setup-slowdns]", *a, flush=True)
@@ -98,6 +111,47 @@ def _pubkey_for_privkey(path):
             return value
     return ""
 
+def _binary_executable(tokens):
+    if not tokens:
+        return False
+    path = tokens[0].lstrip("-@+!")
+    return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+def loopback_tokens(unit_name):
+    return _exec_tokens(_read_text(os.path.join(SYSTEMD_DIR, unit_name)))
+
+def loopback_installed(unit_name):
+    """Unit loopback ada DAN binary ExecStart-nya ada+executable."""
+    return _binary_executable(loopback_tokens(unit_name))
+
+def backup_file(path):
+    if os.path.exists(path):
+        bak = path + ".bak-" + time.strftime("%Y%m%d-%H%M%S")
+        shutil.copy2(path, bak)
+        return bak
+    return ""
+
+def write_if_changed(path, content):
+    """Tulis atomik (tmp di direktori sama + os.replace) hanya bila
+    berubah; backup file lama dulu. Kembalikan True bila berubah."""
+    cur = ""
+    if os.path.exists(path):
+        with open(path) as f:
+            cur = f.read()
+    if cur == content:
+        return False
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    bak = backup_file(path)
+    tmp = path + ".rz-new"
+    with open(tmp, "w") as f:
+        f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    if bak:
+        log("backup", bak)
+    return True
+
 def custom_front():
     """Unit front SlowDNS custom yang sudah memegang UDP 53.
 
@@ -115,36 +169,36 @@ def custom_front():
 
 def custom_output_config(n, dns_ip, old):
     _unit, front = custom_front()
-    hc = _exec_tokens(_read_text(os.path.join(
-        SYSTEMD_DIR, "slowdns-hc-loopback.service")))
-    surya = _exec_tokens(_read_text(os.path.join(
-        SYSTEMD_DIR, "slowdns-surya-loopback.service")))
+    hc = loopback_tokens("slowdns-hc-loopback.service")
+    surya = loopback_tokens("slowdns-surya-loopback.service")
     pairs = _flag_pairs(front, "-dnstt-domain", "-dnstt-forward")
     surya_pair = next(((dm, fw) for dm, fw in pairs
-                       if fw.endswith(":5302") or dm.startswith("surya.")),
-                      ("", ""))
+                       if fw == "127.0.0.1:5302"), ("", ""))
     dnstt_pair = next(((dm, fw) for dm, fw in pairs
-                       if not fw.endswith(":5302")
-                       and not dm.startswith("surya.")), ("", ""))
+                       if fw.endswith(":5353")), ("", ""))
+    # Rantai lengkap saja: forward di front + unit loopback +
+    # binary executable. Selain itu HC/Surya dikosongkan supaya
+    # output/NS tidak mencetak config palsu.
+    hc_ok = (_flag(front, "-hc-forward") == "127.0.0.1:5301"
+             and _binary_executable(hc))
+    surya_ok = bool(surya_pair[0]) and _binary_executable(surya)
     return {
         "host": n["host"],
         "dns": dns_ip or old.get("dns", ""),
-        "hc_ns": _flag(front, "-hc-domain") or old.get("hc_ns", ""),
-        "hc_key": (_pubkey_for_privkey(_flag(hc, "-privkey-file"))
-                   or _read_text("/root/slowdns/server.pub")
-                   or old.get("hc_key", "")),
-        "surya_ns": (surya_pair[0]
-                     or (surya[-2] if len(surya) >= 2 else "")
-                     or old.get("surya_ns", "")),
-        "surya_key": (_pubkey_for_privkey(_flag(surya, "-privkey-file"))
-                      or _read_text("/root/slowdns-surya/server.pub")
-                      or old.get("surya_key", "")),
+        "hc_ns": (_flag(front, "-hc-domain") or old.get("hc_ns", "")) if hc_ok else "",
+        "hc_key": ((_pubkey_for_privkey(_flag(hc, "-privkey-file"))
+                    or _read_text("/root/slowdns/server.pub")
+                    or old.get("hc_key", "")) if hc_ok else ""),
+        "surya_ns": (surya_pair[0] if surya_ok else ""),
+        "surya_key": ((_pubkey_for_privkey(_flag(surya, "-privkey-file"))
+                       or _read_text("/root/slowdns-surya/server.pub")
+                       or old.get("surya_key", "")) if surya_ok else ""),
         "ft_ns": _flag(front, "-xray-domain") or old.get("ft_ns", ""),
         "ft_key": (_pubkey_for_privkey(_flag(front, "-xray-privkey-file"))
                    or _pubkey_for_privkey(_flag(front, "-privkey-file"))
                    or _read_text("/etc/slowdns-xq-test/key.pub")
                    or old.get("ft_key", "")),
-        "dnstt_ns": dnstt_pair[0] or old.get("dnstt_ns", ""),
+        "dnstt_ns": dnstt_pair[0],
     }
 
 # ---------- 1. inbound Xray ----------
@@ -287,26 +341,202 @@ def setup_xray(n):
 
 # ---------- 2-4. kunci, config output, unit ----------
 def ensure_key(path):
-    """Buat pasangan kunci bila belum ada; kembalikan public key (hex)."""
+    """Buat pasangan kunci bila belum ada; kembalikan public key (hex).
+
+    File .key ATAU .pub yang sudah ada tidak pernah ditimpa —
+    termasuk .pub yatim tanpa .key (dulu tertimpa diam-diam dan
+    pubkey berubah). Pasangan tidak lengkap = peringatan jujur +
+    kunci kosong, bukan kunci baru.
+    """
     pub = path[:-4] + ".pub" if path.endswith(".key") else path + ".pub"
     if os.path.exists(path) and os.path.exists(pub):
         return open(pub).read().strip()
     if os.path.exists(path):
-        log("kunci", path, "sudah ada tanpa .pub, tidak ditimpa")
+        log("PERINGATAN: kunci", path, "sudah ada tanpa .pub, tidak ditimpa;"
+            " pasang .pub pasangannya manual")
+        return ""
+    if os.path.exists(pub):
+        log("PERINGATAN:", pub, "sudah ada tanpa kunci privatnya (.pub yatim),"
+            " tidak ditimpa; pubkey lama dipertahankan, pasang kunci"
+            " privat pasangannya manual")
         return ""
     if not os.path.exists(SLOWDNS_BIN):
         log("binary slowdns-roodyzain belum ada, kunci", path, "dilewati")
         return ""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    r = subprocess.run([SLOWDNS_BIN, "-gen-key", "-privkey-file", path,
-                        "-pubkey-file", pub],
+    # Buat ke file sementara dulu, pindahkan hanya bila tujuan
+    # masih kosong (tidak menimpa yang muncul di tengah jalan).
+    tmp_key = path + ".rz-new"
+    tmp_pub = pub + ".rz-new"
+    for tmp in (tmp_key, tmp_pub):
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    r = subprocess.run([SLOWDNS_BIN, "-gen-key", "-privkey-file", tmp_key,
+                        "-pubkey-file", tmp_pub],
                        capture_output=True, text=True, timeout=60)
-    if r.returncode != 0 or not os.path.exists(pub):
+    if r.returncode != 0 or not os.path.exists(tmp_pub) or not os.path.exists(tmp_key):
         log("buat kunci", path, "gagal:", (r.stdout + r.stderr).strip()[-300:])
+        for tmp in (tmp_key, tmp_pub):
+            if os.path.exists(tmp):
+                os.unlink(tmp)
         return ""
-    os.chmod(path, 0o600)
+    if os.path.exists(path) or os.path.exists(pub):
+        log("kunci", path, "muncul saat dibuat, file lama dipertahankan")
+        for tmp in (tmp_key, tmp_pub):
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        return open(pub).read().strip() if os.path.exists(pub) and os.path.exists(path) else ""
+    os.chmod(tmp_key, 0o600)
+    os.replace(tmp_key, path)
+    os.replace(tmp_pub, pub)
     log("kunci baru dibuat:", path)
     return open(pub).read().strip()
+
+SSLH_OPTS = ("--user sslh --listen 127.0.0.1:2222 --ssh 127.0.0.1:22 "
+             "--http 127.0.0.1:80 --anyprot 127.0.0.1:10089")
+
+def fix_sslh():
+    """sslh 127.0.0.1:2222: SSH->22, HTTP/WS->80 (HC VMess/Trojan),
+    selain itu->mux 10089 (VLESS TCP HC). Config/unit lama tanpa
+    --http 127.0.0.1:80 dibetulkan (backup dulu), restart
+    eksplisit, verifikasi active. Kembalikan True bila beres."""
+    changed = False
+    # Unit sslh custom dengan argumen langsung di ExecStart.
+    unit_path = os.path.join(SYSTEMD_DIR, "sslh.service")
+    unit_text = _read_text(unit_path)
+    if unit_text and "sslh" in unit_text:
+        tokens = _exec_tokens(unit_text)
+        if any(t.startswith("--") for t in tokens) and "--http" not in tokens:
+            fixed = re.sub(r"(?m)^(ExecStart=.*)$",
+                           lambda m: m.group(1).rstrip() + " --http 127.0.0.1:80",
+                           unit_text, count=1)
+            if write_if_changed(unit_path, fixed if fixed.endswith("\n") else fixed + "\n"):
+                changed = True
+                log("unit sslh dibetulkan: --http 127.0.0.1:80 ditambahkan")
+    if not (os.path.exists(SSLH_DEFAULT) or shutil.which("sslh")
+            or os.path.isdir(os.path.dirname(SSLH_DEFAULT))):
+        log("PERINGATAN: sslh belum terpasang, HC SSH/VMess/Trojan belum jalan"
+            " (apt-get install -y sslh)")
+        return False
+    cur = open(SSLH_DEFAULT).read() if os.path.exists(SSLH_DEFAULT) else ""
+    required = ("127.0.0.1:2222", "--ssh 127.0.0.1:22",
+                "--http 127.0.0.1:80", "--anyprot 127.0.0.1:10089")
+    if not all(token in cur for token in required):
+        # Config lama (mis. tanpa --http) ditulis ulang kanonis,
+        # backup dulu lewat write_if_changed.
+        if write_if_changed(SSLH_DEFAULT,
+                            'RUN=yes\nDAEMON_OPTS="%s"\n' % SSLH_OPTS):
+            changed = True
+            log("/etc/default/sslh dibetulkan (listen 127.0.0.1:2222,"
+                " --http 127.0.0.1:80)")
+    systemctl("daemon-reload")
+    systemctl("enable", "--now", "sslh.service")
+    if changed:
+        systemctl("restart", "sslh.service")
+    if os.environ.get("RZ_NO_SYSTEMCTL"):
+        return True
+    ok = systemctl("is-active", "--quiet", "sslh.service")
+    if not ok:
+        log("PERINGATAN: sslh tidak active sesudah dibetulkan,"
+            " cek: systemctl status sslh")
+    return ok
+
+def apply_network_tuning():
+    """Buffer UDP cap 416KB (212992) + conntrack 262144 + NOTRACK
+    UDP 53, persisten. Gagal pasang = peringatan jujur, bukan
+    diam-diam dianggap beres. Kembalikan True bila file berubah
+    (socket UDP lama perlu restart supaya cap baru kena)."""
+    changed = False
+    files = {
+        "zz-roodyzain-udp-buffer.conf":
+            "# Buffer UDP SlowDNS/DNSTT cap 212992 -> ss rb/tb 425984 (416KB).\n"
+            "net.core.rmem_max=212992\nnet.core.wmem_max=212992\n"
+            "net.core.rmem_default=212992\nnet.core.wmem_default=212992\n",
+        "zz-roodyzain-conntrack.conf":
+            "# Conntrack SlowDNS: tabel besar + NOTRACK UDP 53 (unit\n"
+            "# roodyzain-notrack-udp53) supaya tidak penuh oleh query DNS.\n"
+            "net.netfilter.nf_conntrack_max=262144\n",
+    }
+    for name, content in files.items():
+        try:
+            if write_if_changed(os.path.join(SYSCTL_DIR, name), content):
+                changed = True
+                log("sysctl persisten ditulis:", name)
+        except Exception as e:
+            log("PERINGATAN: sysctl", name, "gagal ditulis:", e)
+    # NOTRACK persisten lewat unit oneshot (iptables raw PREROUTING
+    # + OUTPUT UDP 53), idempoten pakai -C sebelum -A.
+    notrack_unit = """[Unit]
+Description=ROODYZAIN NOTRACK UDP 53 (SlowDNS/DNSTT, anti conntrack penuh)
+After=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'iptables -t raw -C PREROUTING -p udp --dport 53 -j NOTRACK 2>/dev/null || iptables -t raw -A PREROUTING -p udp --dport 53 -j NOTRACK; iptables -t raw -C OUTPUT -p udp --sport 53 -j NOTRACK 2>/dev/null || iptables -t raw -A OUTPUT -p udp --sport 53 -j NOTRACK'
+ExecStop=/bin/sh -c 'iptables -t raw -D PREROUTING -p udp --dport 53 -j NOTRACK 2>/dev/null; iptables -t raw -D OUTPUT -p udp --sport 53 -j NOTRACK 2>/dev/null; true'
+
+[Install]
+WantedBy=multi-user.target
+"""
+    try:
+        if write_if_changed(os.path.join(
+                SYSTEMD_DIR, "roodyzain-notrack-udp53.service"), notrack_unit):
+            changed = True
+            log("unit roodyzain-notrack-udp53 ditulis")
+    except Exception as e:
+        log("PERINGATAN: unit NOTRACK gagal ditulis:", e)
+    if SYSCTL_DIR != "/etc/sysctl.d" or os.environ.get("RZ_NO_SYSTEMCTL"):
+        log("tuning jaringan: file persisten ditulis, penerapan live"
+            " dilewati (mock/RZ_NO_SYSTEMCTL)")
+        return changed
+    for name in files:
+        r = subprocess.run(["sysctl", "-p", os.path.join(SYSCTL_DIR, name)],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            log("PERINGATAN: sysctl -p", name, "gagal:",
+                (r.stdout + r.stderr).strip()[-300:])
+    for key, want in (("net.core.rmem_max", "212992"),
+                      ("net.core.wmem_max", "212992"),
+                      ("net.netfilter.nf_conntrack_max", "262144")):
+        r = subprocess.run(["sysctl", "-n", key], capture_output=True,
+                           text=True, timeout=30)
+        got = r.stdout.strip()
+        if got != want:
+            log("PERINGATAN:", key, "=", got or "?", "bukan", want,
+                "(ada sysctl lain yang menimpa / modul conntrack belum ada)")
+    systemctl("daemon-reload")
+    if shutil.which("iptables"):
+        systemctl("enable", "--now", "roodyzain-notrack-udp53.service")
+        if changed:
+            systemctl("restart", "roodyzain-notrack-udp53.service")
+        for chain, spec in (("PREROUTING", "--dport"), ("OUTPUT", "--sport")):
+            r = subprocess.run(["iptables", "-t", "raw", "-C", chain,
+                                "-p", "udp", spec, "53", "-j", "NOTRACK"],
+                               capture_output=True, text=True, timeout=30)
+            if r.returncode != 0:
+                log("PERINGATAN: NOTRACK", chain, "UDP 53 belum terpasang")
+    else:
+        log("PERINGATAN: iptables tidak ada, NOTRACK UDP 53 belum terpasang")
+    return changed
+
+def restart_fronts():
+    """Restart eksplisit front SlowDNS yang benar-benar terpasang
+    (generik maupun custom 109), verifikasi active."""
+    ok = True
+    for name in ("slowdns-xq-test.service", "slowdns-1ftunnel.service",
+                 "slowdns-roodyzain.service"):
+        if not os.path.exists(os.path.join(SYSTEMD_DIR, name)):
+            continue
+        if not systemctl("restart", name):
+            log("PERINGATAN: restart", name, "gagal")
+            ok = False
+        elif not os.environ.get("RZ_NO_SYSTEMCTL") and not systemctl(
+                "is-active", "--quiet", name):
+            log("PERINGATAN:", name, "tidak active sesudah restart")
+            ok = False
+    return ok
 
 def setup_slowdns_service(n, dns_ip):
     os.makedirs(NOOBZ_DIR, exist_ok=True)
@@ -317,37 +547,57 @@ def setup_slowdns_service(n, dns_ip):
             old = json.load(open(cfg_path))
         except Exception:
             old = {}
+    tuning_changed = apply_network_tuning()
     custom_unit, _front = custom_front()
     if custom_unit:
         cfg = custom_output_config(n, dns_ip, old)
-        if cfg != old:
-            with open(cfg_path, "w") as f:
-                json.dump(cfg, f, indent=2)
-                f.write("\n")
+        content = json.dumps(cfg, indent=2) + "\n"
+        if write_if_changed(cfg_path, content):
             log("slowdns-output.json dilengkapi dari unit custom",
                 custom_unit)
         else:
             log("slowdns-output.json sudah sesuai unit custom", custom_unit)
         log("front SlowDNS custom", custom_unit,
             "dipertahankan; unit/inbound generik tidak ditulis")
+        fix_sslh()
+        if tuning_changed:
+            restart_fronts()
         systemctl("restart", "slowdns-output.service")
         return
     keydir = os.path.join(NOOBZ_DIR, "slowdns-keys")
-    hc_key = ensure_key(os.path.join(keydir, "hc.key"))
     ft_key = ensure_key(os.path.join(keydir, "x1ft.key"))
-    surya_key = (_read_text("/root/slowdns-surya/server.pub")
+    # HC/Surya loopback tertutup tidak dibundel: hanya bila unit
+    # loopback + binary executable sudah dipasang manual, forward
+    # dan output/NS-nya ikut dipasang. Fresh = belum ada HC/Surya.
+    hc_tokens = loopback_tokens("slowdns-hc-loopback.service")
+    surya_tokens = loopback_tokens("slowdns-surya-loopback.service")
+    hc_key = (_pubkey_for_privkey(_flag(hc_tokens, "-privkey-file"))
+              or _read_text("/root/slowdns/server.pub")
+              or old.get("hc_key", ""))
+    surya_key = (_pubkey_for_privkey(_flag(surya_tokens, "-privkey-file"))
+                 or _read_text("/root/slowdns-surya/server.pub")
                  or old.get("surya_key", ""))
+    hc_ok = loopback_installed("slowdns-hc-loopback.service") and bool(hc_key)
+    surya_ok = (loopback_installed("slowdns-surya-loopback.service")
+                and bool(surya_key))
+    if not hc_ok:
+        hc_key = ""
+    if not surya_ok:
+        surya_key = ""
+    if not hc_ok:
+        log("HC loopback belum terpasang (binary tertutup tidak dibundel),"
+            " output/NS HC tidak ditampilkan")
+    if not surya_ok:
+        log("Surya loopback belum terpasang (binary tertutup tidak dibundel),"
+            " output/NS Surya tidak ditampilkan")
     cfg = {"host": n["host"],
            "dns": dns_ip or old.get("dns", ""),
-           "hc_ns": n["hc_ns"], "hc_key": hc_key or old.get("hc_key", ""),
-           "surya_ns": n["surya_ns"] if surya_key else old.get("surya_ns", ""),
+           "hc_ns": n["hc_ns"] if hc_ok else "", "hc_key": hc_key,
+           "surya_ns": n["surya_ns"] if surya_ok else "",
            "surya_key": surya_key,
            "ft_ns": n["ft_ns"], "ft_key": ft_key or old.get("ft_key", ""),
            "dnstt_ns": n["dnstt_ns"]}
-    if cfg != old:
-        with open(cfg_path, "w") as f:
-            json.dump(cfg, f, indent=2)
-            f.write("\n")
+    if write_if_changed(cfg_path, json.dumps(cfg, indent=2) + "\n"):
         if old and old.get("host") and old.get("host") != n["host"]:
             log("slowdns-output.json diperbarui, domain",
                 old.get("host"), "->", n["host"], "(kunci dipertahankan)")
@@ -355,59 +605,46 @@ def setup_slowdns_service(n, dns_ip):
             log("slowdns-output.json dibuat/dilengkapi")
     else:
         log("slowdns-output.json sudah sesuai domain", n["host"])
-    unit_path = os.path.join(SYSTEMD_DIR, "slowdns-roodyzain.service")
-    unit_changed = False
-    if True:
-        unit = """[Unit]
-Description=SlowDNS ROODYZAIN (HC + 1FTunnel + DNSTT DeemXray, UDP 53)
+    if not ft_key:
+        log("PERINGATAN: kunci 1FTunnel belum lengkap, unit generik"
+            " tidak ditulis/direstart (perbaiki pasangan kunci dulu)")
+        fix_sslh()
+        systemctl("restart", "slowdns-output.service")
+        return
+    hc_args = ("-hc-domain %s -hc-forward 127.0.0.1:5301 " % n["hc_ns"]
+               if hc_ok else "")
+    surya_args = ("-dnstt-domain %s -dnstt-forward 127.0.0.1:5302 "
+                  % n["surya_ns"] if surya_ok else "")
+    unit = """[Unit]
+Description=SlowDNS ROODYZAIN (1FTunnel + DNSTT DeemXray%s, UDP 53)
 After=network-online.target xray.service sslh.service
 Wants=network-online.target
 
 [Service]
 TimeoutStopSec=15
-ExecStart=%s -udp :53 -mtu 1232 -privkey-file %s/x1ft.key -hc-domain %s -hc-privkey-file %s/hc.key -hc-upstream 127.0.0.1:2222 -xray-domain %s -xray-privkey-file %s/x1ft.key -xray-route /vless=127.0.0.1:10090,/vmess=127.0.0.1:10091,/trojan=127.0.0.1:10092 -dnstt-domain %s -dnstt-forward 127.0.0.1:5353 -dnstt-domain %s -dnstt-forward 127.0.0.1:5354 -dnstt-domain %s -dnstt-forward 127.0.0.1:5355 %s 127.0.0.1:2222
+ExecStart=%s -udp :53 -mtu 1232 -privkey-file %s/x1ft.key %s-xray-domain %s -xray-privkey-file %s/x1ft.key -xray-route /vless=127.0.0.1:10090,/vmess=127.0.0.1:10091,/trojan=127.0.0.1:10092 -dnstt-domain %s -dnstt-forward 127.0.0.1:5353 -dnstt-domain %s -dnstt-forward 127.0.0.1:5354 -dnstt-domain %s -dnstt-forward 127.0.0.1:5355 %s%s 127.0.0.1:2222
 Restart=on-failure
 RestartSec=5s
 LimitNOFILE=1048576
 
 [Install]
 WantedBy=multi-user.target
-""" % (SLOWDNS_BIN, keydir, n["hc_ns"], keydir, n["ft_ns"], keydir,
-       n["dnstt_ns"], n["dnstt_vmess_ns"], n["dnstt_trojan_ns"], n["ns1ft"])
-        cur_unit = open(unit_path).read() if os.path.exists(unit_path) else ""
-        if cur_unit != unit:
-            os.makedirs(SYSTEMD_DIR, exist_ok=True)
-            if cur_unit:
-                shutil.copy2(unit_path, unit_path + ".bak-"
-                             + time.strftime("%Y%m%d-%H%M%S"))
-            with open(unit_path, "w") as f:
-                f.write(unit)
-            unit_changed = True
-            log("unit slowdns-roodyzain.service ditulis untuk domain",
-                n["host"], "(kunci tidak ditimpa)")
-        else:
-            log("unit slowdns-roodyzain.service sudah sesuai domain", n["host"])
-    # sslh: SSH -> 22, HTTP/WS -> 80 (VMess/Trojan HC), selain itu
-    # -> mux SlowDNS 10089 (VLESS TCP HC)
-    if (os.path.exists(SSLH_DEFAULT) or shutil.which("sslh")
-            or os.path.isdir(os.path.dirname(SSLH_DEFAULT))):
-        cur = open(SSLH_DEFAULT).read() if os.path.exists(SSLH_DEFAULT) else ""
-        if "127.0.0.1:2222" not in cur:
-            os.makedirs(os.path.dirname(SSLH_DEFAULT), exist_ok=True)
-            with open(SSLH_DEFAULT, "w") as f:
-                f.write('RUN=yes\nDAEMON_OPTS="--user sslh '
-                        '--listen 127.0.0.1:2222 --ssh 127.0.0.1:22 '
-                        '--http 127.0.0.1:80 '
-                        '--anyprot 127.0.0.1:10089"\n')
-            log("/etc/default/sslh ditulis (listen 127.0.0.1:2222)")
-        systemctl("enable", "--now", "sslh.service")
-        systemctl("restart", "sslh.service")
+""" % ((" + HC/Surya loopback" if (hc_ok or surya_ok) else ""),
+       SLOWDNS_BIN, keydir, hc_args, n["ft_ns"], keydir,
+       n["dnstt_ns"], n["dnstt_vmess_ns"], n["dnstt_trojan_ns"],
+       surya_args, n["ns1ft"])
+    unit_path = os.path.join(SYSTEMD_DIR, "slowdns-roodyzain.service")
+    unit_changed = write_if_changed(unit_path, unit)
+    if unit_changed:
+        log("unit slowdns-roodyzain.service ditulis untuk domain",
+            n["host"], "(kunci tidak ditimpa)")
     else:
-        log("sslh belum terpasang, lewati (apt-get install -y sslh)")
+        log("unit slowdns-roodyzain.service sudah sesuai domain", n["host"])
+    fix_sslh()
     systemctl("daemon-reload")
     systemctl("enable", "--now", "slowdns-roodyzain.service")
-    if unit_changed:
-        systemctl("restart", "slowdns-roodyzain.service")
+    if unit_changed or tuning_changed:
+        restart_fronts()
     systemctl("restart", "slowdns-output.service")
 
 # ---------- 5. konverter ----------
@@ -484,22 +721,26 @@ def main():
     setup_slowdns_service(n, a.dns.strip())
     setup_konverter()
     print("")
-    print("Record NS yang harus dibuat manual di Cloudflare (DNS only/abu-abu):")
+    print("Record NS yang harus dibuat manual di Cloudflare (DNS only/abu-abu),")
+    print("hanya untuk yang benar-benar aktif/terpasang:")
+    cfg = {}
+    try:
+        cfg = json.load(open(os.path.join(NOOBZ_DIR, "slowdns-output.json")))
+    except Exception:
+        pass
     if custom_unit:
-        cfg = {}
-        try:
-            cfg = json.load(open(os.path.join(
-                NOOBZ_DIR, "slowdns-output.json")))
-        except Exception:
-            pass
+        _unit, front = custom_front()
         ns_list = [cfg.get(k, "") for k in
                    ("hc_ns", "surya_ns", "ft_ns", "dnstt_ns")]
-        ns_list.append(n["ns1ft"])
+        # Nameserver positional front custom (token sebelum upstream).
+        if len(front) >= 2 and "." in front[-2]:
+            ns_list.append(front[-2])
     else:
-        ns_list = [n["hc_ns"], n["ft_ns"], n["ns1ft"], n["dnstt_ns"],
+        ns_list = [cfg.get("hc_ns", ""), cfg.get("surya_ns", ""),
+                   n["ft_ns"], n["ns1ft"], n["dnstt_ns"],
                    n["dnstt_vmess_ns"], n["dnstt_trojan_ns"]]
-        if _read_text("/root/slowdns-surya/server.pub"):
-            ns_list.append(n["surya_ns"])
+        if not cfg.get("ft_key"):
+            ns_list = [cfg.get("hc_ns", ""), cfg.get("surya_ns", "")]
     for ns in dict.fromkeys(ns for ns in ns_list if ns):
         print("  NS  %s  ->  %s" % (ns, host))
     print("A record %s -> IP VPS ini juga harus ada (abu-abu)." % host)

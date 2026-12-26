@@ -73,6 +73,16 @@ def _pubkey_for_privkey(path):
             return value
     return ""
 
+def _binary_executable(tokens):
+    # ExecStart boleh diawali prefix systemd (-, @, +, !); binary
+    # loopback/front hanya dianggap terpasang bila file-nya ada
+    # dan executable. Unit yatim tanpa binary tidak boleh membuat
+    # output HC/Surya tampil (config palsu, aplikasi tidak connect).
+    if not tokens:
+        return False
+    path = tokens[0].lstrip("-@+!")
+    return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
 def _first_pubkey(env_name, candidates):
     override = os.environ.get(env_name, "")
     if override:
@@ -126,11 +136,17 @@ def discover_config(cfg):
     surya_tokens = _exec_tokens(_read_text(_unit_path("slowdns-surya-loopback.service")))
     dnstt_pairs = _flag_pairs(front_tokens, "-dnstt-domain", "-dnstt-forward")
 
-    # HC hanya ditampilkan bila binary HC resmi memang dipasang
-    # (loopback 5301 atau front meneruskan ke sana). Binary gabungan
-    # sendiri ditolak aplikasi HC, jadi jangan tampilkan config palsu.
+    # HC/Surya hanya ditampilkan bila rantai loopback LENGKAP:
+    # front meneruskan domainnya ke 127.0.0.1:5301/5302, unit
+    # loopback ada, dan binary ExecStart loopback ada+executable.
+    # Binary gabungan sendiri ditolak aplikasi HC, dan unit yatim
+    # tanpa binary / forward tanpa loopback sama-sama config palsu.
+    # Binary HC/Surya tertutup tidak dibundel repo: instalasi fresh
+    # belum punya HC/Surya sampai loopback dipasang manual.
+    front_ok = _binary_executable(front_tokens)
     hc_forward = _flag(front_tokens, "-hc-forward")
-    hc_installed = bool(hc_tokens or hc_forward.endswith(":5301"))
+    hc_installed = bool(front_ok and hc_forward == "127.0.0.1:5301"
+                        and _binary_executable(hc_tokens))
     if hc_installed:
         cfg["hc_ns"] = (_flag(front_tokens, "-hc-domain")
                         or (hc_tokens[-2] if len(hc_tokens) >= 2 else "")
@@ -145,7 +161,8 @@ def discover_config(cfg):
 
     surya_pair = next(((dm, fw) for dm, fw in dnstt_pairs
                        if fw.endswith(":5302") or dm.startswith("surya.")), ("", ""))
-    surya_installed = bool(surya_tokens or surya_pair[0])
+    surya_installed = bool(front_ok and surya_pair[1] == "127.0.0.1:5302"
+                           and _binary_executable(surya_tokens))
     if surya_installed:
         cfg["surya_ns"] = (surya_pair[0]
                            or (surya_tokens[-2] if len(surya_tokens) >= 2 else "")
@@ -158,22 +175,29 @@ def discover_config(cfg):
     else:
         cfg["surya_ns"] = cfg["surya_key"] = ""
 
-    cfg["ft_ns"] = _flag(front_tokens, "-xray-domain") or cfg["ft_ns"]
-    cfg["ft_key"] = (_pubkey_for_privkey(_flag(front_tokens, "-xray-privkey-file"))
-                     or _pubkey_for_privkey(_flag(front_tokens, "-privkey-file"))
-                     or _first_pubkey("RZ_SLOWDNS_1FT_PUBKEY_FILE", (
-                         "/etc/slowdns-xq-test/key.pub",
-                         "/root/slowdns-1ftunnel/server.pub",
-                         "/etc/noobzvpns/slowdns-keys/x1ft.pub"))
-                     or cfg["ft_key"])
+    if front_ok:
+        cfg["ft_ns"] = _flag(front_tokens, "-xray-domain") or cfg["ft_ns"]
+        cfg["ft_key"] = (_pubkey_for_privkey(_flag(front_tokens, "-xray-privkey-file"))
+                         or _pubkey_for_privkey(_flag(front_tokens, "-privkey-file"))
+                         or _first_pubkey("RZ_SLOWDNS_1FT_PUBKEY_FILE", (
+                             "/etc/slowdns-xq-test/key.pub",
+                             "/root/slowdns-1ftunnel/server.pub",
+                             "/etc/noobzvpns/slowdns-keys/x1ft.pub"))
+                         or cfg["ft_key"])
+    else:
+        # Front tidak terpasang/binary hilang: jangan tampilkan
+        # output 1FTunnel dari config lama yang sudah basi.
+        cfg["ft_ns"] = cfg["ft_key"] = ""
 
     # DNSTT DeemXray adalah pasangan forward selain Surya. Di 109
     # domainnya slow-sg.*, bukan pola dnstt.<host>.
     dnstt_pair = next(((dm, fw) for dm, fw in dnstt_pairs
                        if not fw.endswith(":5302") and not dm.startswith("surya.")),
                       ("", ""))
-    cfg["dnstt_ns"] = dnstt_pair[0] or cfg["dnstt_ns"] or (
-        ("dnstt." + cfg["host"]) if cfg["host"] else "")
+    # DNSTT hanya bila front benar-benar meneruskannya ke Xray
+    # (5353); tebakan pola dnstt.<host> tanpa forward = NS palsu.
+    cfg["dnstt_ns"] = dnstt_pair[0] if (front_ok
+                                        and dnstt_pair[1].endswith(":5353")) else ""
 
     routes = {}
     for item in _flag(front_tokens, "-xray-route").split(","):

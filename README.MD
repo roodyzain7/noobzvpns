@@ -21,20 +21,41 @@ routing menu SlowDNS + konverter `/konverter/` + inbound Xray SlowDNS
 + core Xray terpasang tanpa menunggu timer 6 jam dan tanpa perintah
 manual.
 
-Installer sekalian memasang binary **SlowDNS ROODYZAIN** gabungan
-(HC + 1FTunnel + DNSTT DeemXray dalam satu binary UDP 53) ke
+Installer sekalian memasang binary **SlowDNS ROODYZAIN** front
+(1FTunnel + DNSTT DeemXray dalam satu binary UDP 53) ke
 `/usr/local/bin/slowdns-roodyzain`, dan update otomatis 6 jam ikut
-memperbaruinya dari repo ini. Source-nya di `slowdns-roodyzain/`
-(fork dnstt CC0), binary dikemas gzip+base64 terpotong dengan
-SHA-256. Bila domain diisi, `setup-slowdns.py` membuat kunci
-HC + 1FTunnel (tidak pernah menimpa kunci lama), config
-`slowdns-output.json` (ikut domain baru bila domain diganti, kunci
-dipertahankan), unit `slowdns-roodyzain` + sslh
-127.0.0.1:2222, inbound Xray SlowDNS (1FTunnel WS 10090-10092, TCP
-10086-10088 + mux 10089, DNSTT 5353-5355) dan konverter
+memperbaruinya dari repo ini: rakit di `/tmp`, verifikasi SHA-256,
+pasang atomik (backup lama + rename), restart eksplisit front yang
+benar-benar terpasang (generik maupun custom seperti
+`slowdns-xq-test` di 109, unit custom tidak ditimpa) + verifikasi
+active, rollback binary lama bila gagal bangun. Source-nya di
+`slowdns-roodyzain/` (fork dnstt CC0), binary dikemas
+gzip+base64 terpotong dengan SHA-256.
+
+**HC dan Surya tidak dibundel.** Keduanya binary tertutup yang
+jalan loopback (`127.0.0.1:5301` HC, `127.0.0.1:5302` Surya) dan
+harus dipasang manual; instalasi fresh belum punya HC/Surya.
+Forward di unit front, output akun, dan record NS HC/Surya hanya
+dipasang/ditampilkan/dicetak bila rantai loopback lengkap:
+forward di unit front + unit loopback ada + binary ExecStart
+loopback ada dan executable. Tanpa itu tidak ada output/NS
+HC/Surya palsu.
+
+Bila domain diisi, `setup-slowdns.py` membuat kunci 1FTunnel
+(file `.key`/`.pub` yang sudah ada, termasuk `.pub` yatim, tidak
+pernah ditimpa — pubkey/nameserver tetap saat reinstall/update),
+config `slowdns-output.json` (ikut domain baru bila domain
+diganti, kunci dipertahankan, backup sebelum config/unit/sslh
+diubah), unit `slowdns-roodyzain` + sslh 127.0.0.1:2222 (config
+sslh lama tanpa `--http 127.0.0.1:80` dibetulkan + restart +
+verifikasi, supaya HC VMess/Trojan WS jalan), inbound Xray
+SlowDNS (1FTunnel WS 10090-10092, TCP 10086-10088 + mux 10089,
+DNSTT 5353-5355), buffer UDP cap **416KB** (sysctl 212992) +
+conntrack 262144 + NOTRACK UDP 53 persisten, dan konverter
 `/konverter/`, semuanya idempoten dan diulang tiap update. Yang
-tetap manual: record NS Cloudflare (daftarnya dicetak installer),
-Start Installation di panel, dan sertifikat domain. Detail:
+tetap manual: record NS Cloudflare (hanya NS yang benar-benar
+aktif yang dicetak installer), Start Installation di panel, dan
+sertifikat domain. Detail:
 [slowdns-roodyzain/README.md](slowdns-roodyzain/README.md).
 
 Core Xray yang dipasang installer + update otomatis adalah
@@ -55,8 +76,9 @@ navigasi bawah panel (status SlowDNS, buat trial 1 hari, output akun
 lengkap WS + SlowDNS HC + SlowDNS Surya + 1FTunnel + DNSTT VLESS
 type CAA, catatan anti-bengong + MTU, tombol Salin) tanpa login
 kedua, dan output SlowDNS/DNSTT sekalian tampil di modal
-**Configuration Links**. HC/Surya hanya tampil bila binary resmi
-loopback-nya memang terpasang (HC Type NULL, Surya Type Automatic +
+**Configuration Links**. HC/Surya hanya tampil bila rantai
+loopback-nya lengkap (forward di front + unit loopback + binary
+executable; binary tertutupnya tidak dibundel, fresh belum ada) (HC Type NULL, Surya Type Automatic +
 verifikasi SuryaVPN nyalakan; VLESS TCP 443, VMess/Trojan WS 80 —
 HC lewat sslh `--http 127.0.0.1:80`). DNSTT
 VMess/Trojan tidak ditampilkan, DeemXray menolak import-nya.
