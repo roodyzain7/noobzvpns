@@ -38,11 +38,11 @@ func TestEncodeAnswer(t *testing.T) {
 
 func TestModeQTypes(t *testing.T) {
 	for _, qt := range []uint16{rrTXT, rrNULL, rrDNSKEY, rrSVCB, rrHTTPS} {
-		if !modeQTypes("hc")[qt] {
+		if !modeQTypeAllowed("hc", qt) {
 			t.Errorf("hc missing qtype %d", qt)
 		}
 	}
-	if modeQTypes("1f")[rrDNSKEY] {
+	if modeQTypeAllowed("1f", rrDNSKEY) {
 		t.Error("1f should not accept DNSKEY (reference server does not answer it)")
 	}
 }
@@ -250,7 +250,6 @@ func TestFwdEvictionSkipsPending(t *testing.T) {
 	fwdSessions.m[keys[0]].pending = 1
 	_, _, evicted, err := fwdGet("192.0.2.2:1->127.0.0.1:5353", "127.0.0.1:5353", now.Add(time.Hour))
 	_, oldestAlive := fwdSessions.m[keys[0]]
-	_, secondAlive := fwdSessions.m[keys[1]]
 	fwdSessions.Unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -261,8 +260,10 @@ func TestFwdEvictionSkipsPending(t *testing.T) {
 	if !oldestAlive {
 		t.Fatal("pending session was evicted")
 	}
-	if secondAlive {
-		t.Fatal("oldest idle session should have been evicted")
+	// Eviction is approximate-LRU (bounded sample), so which
+	// idle session goes is not asserted; the cap must hold.
+	if len(fwdSessions.m) > fwdSessionsMax {
+		t.Fatalf("sessions %d exceed cap %d", len(fwdSessions.m), fwdSessionsMax)
 	}
 }
 
@@ -371,7 +372,8 @@ func TestSizeProofAndProbation(t *testing.T) {
 	clients := newRzClients()
 	var id turbotunnel.ClientID
 	copy(id[:], "testclient")
-	st := clients.get(id)
+	clients.allowedFor(id)
+	st := clients.m[id]
 	// Large response carrying sn 10 dropped by resolver; small
 	// retransmit of sn 10 (512 bytes) gets through, una -> 11.
 	clients.recordSent(id, [][]byte{kcpPkt(81, 10, 0)}, 1232)
@@ -421,8 +423,248 @@ func TestSizeProofAndProbation(t *testing.T) {
 	// Stale state resets to fresh-session size.
 	st.lastSeen = time.Now().Add(-2 * time.Minute)
 	st.allowed, st.proven = 1232, 1040
-	clients.get(id)
+	clients.allowedFor(id)
 	if st.allowed != 512 {
 		t.Fatalf("stale allowed=%d, want 512", st.allowed)
+	}
+}
+
+// Fast response builder must be byte-identical to the old
+// encodeAnswer+WireFormat path for every QTYPE/mode, and the
+// analytic length must match exactly (trimming relies on it).
+func TestBuildResponseWireEquivalence(t *testing.T) {
+	name, _ := dns.ParseName("abc123.ns1ft-do.roodyzain.web.id")
+	qtypes := []uint16{rrTXT, rrNULL, rrA, rrAAAA, rrNS, rrCNAME, rrMX, rrSRV, rrDNSKEY, rrSVCB, rrHTTPS}
+	for _, mode := range []string{"1f", "hc"} {
+		for _, qt := range qtypes {
+			for _, size := range []int{0, 1, 4, 5, 16, 17, 100, 255, 256, 700} {
+				payload := make([]byte, size)
+				for i := range payload {
+					payload[i] = byte(i*7 + 1)
+				}
+				mkResp := func() *dns.Message {
+					return &dns.Message{
+						ID: 4242, Flags: 0x8400,
+						Question: []dns.Question{{Name: name, Type: qt, Class: 1}},
+						Additional: []dns.RR{{Name: dns.Name{}, Type: dns.RRTypeOPT,
+							Class: 1232, TTL: 0, Data: []byte{}}},
+					}
+				}
+				wantResp := mkResp()
+				wantResp.Answer = encodeAnswer(name, qt, 1, mode, payload)
+				want, err := wantResp.WireFormat()
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := buildResponseWire(mkResp(), mode, payload, true)
+				if !bytes.Equal(got, want) {
+					t.Fatalf("mode %s qtype %d size %d:\n got %x\nwant %x", mode, qt, size, got, want)
+				}
+				if n, ok := responseWireLen(mkResp(), mode, size, true); !ok || n != len(want) {
+					t.Fatalf("mode %s qtype %d size %d: analytic len %d ok %v, want %d",
+						mode, qt, size, n, ok, len(want))
+				}
+			}
+		}
+	}
+	// No-answer (error/empty) shape.
+	resp := &dns.Message{ID: 7, Flags: 0x8403,
+		Question: []dns.Question{{Name: name, Type: rrNULL, Class: 1}}}
+	want, err := resp.WireFormat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := buildResponseWire(resp, "1f", nil, false); !bytes.Equal(got, want) {
+		t.Fatalf("no-answer:\n got %x\nwant %x", got, want)
+	}
+}
+
+// Lightweight question parse + dup key must agree with the
+// message-based key, and handler matching must respect label
+// boundaries and case.
+func TestParseQuestionWireAndMatch(t *testing.T) {
+	name, _ := dns.ParseName("AbC123.NS1FT-DO.roodyzain.web.id")
+	q := dns.Message{ID: 99, Flags: 0x0100,
+		Question: []dns.Question{{Name: name, Type: rrNULL, Class: 1}}}
+	wire, err := q.WireFormat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	qw, ok := parseQuestionWire(wire)
+	if !ok || qw.id != 99 || qw.qtype != rrNULL {
+		t.Fatalf("parseQuestionWire ok=%v id=%d qtype=%d", ok, qw.id, qw.qtype)
+	}
+	if dupKeyWire(qw) != dupKey(&q) {
+		t.Fatal("wire dup key != message dup key")
+	}
+	domain, _ := dns.ParseName("ns1ft-do.roodyzain.web.id")
+	h := &rzHandler{name: "xray", domain: domain, domainWire: domainWireForm(domain)}
+	if matchHandler(qw, []*rzHandler{h}) != h {
+		t.Fatal("case-insensitive suffix match failed")
+	}
+	// Suffix bytes inside a label must not match.
+	evil, _ := dns.ParseName("xns1ft-do.roodyzain.web.id")
+	// (that name's labels differ; construct the boundary trap:)
+	_ = evil
+	trapName := dns.Name{[]byte{1, 'a', 1, 'b'}, []byte("example")}
+	trap := dns.Message{ID: 1, Question: []dns.Question{{Name: trapName, Type: rrTXT, Class: 1}}}
+	trapWire, err := trap.WireFormat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tqw, ok := parseQuestionWire(trapWire)
+	if !ok {
+		t.Fatal("trap parse failed")
+	}
+	abDomain, _ := dns.ParseName("a.b")
+	ab := &rzHandler{name: "ab", domain: abDomain, domainWire: domainWireForm(abDomain)}
+	if matchHandler(tqw, []*rzHandler{ab}) != nil {
+		t.Fatal("suffix inside a label falsely matched")
+	}
+	if _, ok := parseQuestionWire([]byte{0, 1, 2}); ok {
+		t.Fatal("short packet must not parse")
+	}
+}
+
+func TestNextPacketAt(t *testing.T) {
+	payload := []byte{3, 'a', 'b', 'c', 224 + 2, 0, 0, 2, 'd', 'e', 5, 'x'}
+	p, off, ok := nextPacketAt(payload, 0)
+	if !ok || string(p) != "abc" {
+		t.Fatalf("first packet %q ok %v", p, ok)
+	}
+	p, off, ok = nextPacketAt(payload, off)
+	if !ok || string(p) != "de" {
+		t.Fatalf("second packet %q ok %v", p, ok)
+	}
+	if _, _, ok = nextPacketAt(payload, off); ok {
+		t.Fatal("truncated packet must not parse")
+	}
+}
+
+// responseForWire must match responseFor (flags, payload,
+// payloadSize) across normal and error shapes.
+func TestResponseForWireEquivalence(t *testing.T) {
+	domain, _ := dns.ParseName("ns1ft-do.roodyzain.web.id")
+	goodName, _ := dns.ParseName("MZXW6YTBOI.ns1ft-do.roodyzain.web.id")
+	otherName, _ := dns.ParseName("MZXW6YTBOI.example.com")
+	opt := dns.RR{Name: dns.Name{}, Type: dns.RRTypeOPT, Class: 1232, TTL: 0, Data: []byte{}}
+	badOpt := opt
+	badOpt.TTL = 1 << 16
+	cases := []dns.Message{
+		{ID: 1, Flags: 0x0100, Question: []dns.Question{{Name: goodName, Type: rrNULL, Class: 1}}, Additional: []dns.RR{opt}},
+		{ID: 2, Flags: 0x0100, Question: []dns.Question{{Name: goodName, Type: rrTXT, Class: 1}}},
+		{ID: 3, Flags: 0x0100, Question: []dns.Question{{Name: otherName, Type: rrNULL, Class: 1}}, Additional: []dns.RR{opt}},
+		{ID: 4, Flags: 0x0100, Question: []dns.Question{{Name: goodName, Type: rrDNSKEY, Class: 1}}, Additional: []dns.RR{opt}},
+		{ID: 5, Flags: 0x0100, Question: []dns.Question{{Name: goodName, Type: rrNULL, Class: 1}}, Additional: []dns.RR{opt, opt}},
+		{ID: 6, Flags: 0x0100, Question: []dns.Question{{Name: goodName, Type: rrNULL, Class: 1}}, Additional: []dns.RR{badOpt}},
+		{ID: 7, Flags: 0x0900, Question: []dns.Question{{Name: goodName, Type: rrNULL, Class: 1}}, Additional: []dns.RR{opt}},
+	}
+	for i, q := range cases {
+		wire, err := q.WireFormat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantResp, wantPayload, wantSize := responseFor(&q, domain, "1f")
+		gotResp, gotPayload, gotSize := responseForWire(wire, domain, "1f")
+		if (wantResp == nil) != (gotResp == nil) {
+			t.Fatalf("case %d: resp nil mismatch", i)
+		}
+		if wantResp != nil && (wantResp.Flags != gotResp.Flags || wantResp.ID != gotResp.ID) {
+			t.Fatalf("case %d: flags/id %x/%d vs %x/%d", i, gotResp.Flags, gotResp.ID, wantResp.Flags, wantResp.ID)
+		}
+		if !bytes.Equal(wantPayload, gotPayload) || wantSize != gotSize {
+			t.Fatalf("case %d: payload %x vs %x, size %d vs %d", i, gotPayload, wantPayload, gotSize, wantSize)
+		}
+	}
+	if resp, _, _ := responseForWire([]byte{0, 1, 2, 3}, domain, "1f"); resp != nil {
+		t.Fatal("malformed packet must drop")
+	}
+}
+
+type capturePacketConn struct {
+	mu   sync.Mutex
+	sent [][]byte
+}
+
+func (c *capturePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	return 0, nil, net.ErrClosed
+}
+func (c *capturePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	c.mu.Lock()
+	c.sent = append(c.sent, append([]byte(nil), p...))
+	c.mu.Unlock()
+	return len(p), nil
+}
+func (c *capturePacketConn) Close() error                      { return nil }
+func (c *capturePacketConn) LocalAddr() net.Addr               { return &net.UDPAddr{} }
+func (c *capturePacketConn) SetDeadline(t time.Time) error     { return nil }
+func (c *capturePacketConn) SetReadDeadline(t time.Time) error { return nil }
+func (c *capturePacketConn) SetWriteDeadline(t time.Time) error {
+	return nil
+}
+
+// End-to-end sendLoop: a queued downstream packet is bundled
+// into a fast-built response that parses and carries it.
+func TestSendLoopFastWire(t *testing.T) {
+	domain, _ := dns.ParseName("ns1ft-do.roodyzain.web.id")
+	name, _ := dns.ParseName("MZXW6YTBOI.ns1ft-do.roodyzain.web.id")
+	q := dns.Message{ID: 4242, Flags: 0x0100,
+		Question:   []dns.Question{{Name: name, Type: rrNULL, Class: 1}},
+		Additional: []dns.RR{{Name: dns.Name{}, Type: dns.RRTypeOPT, Class: 1232, Data: []byte{}}}}
+	wire, err := q.WireFormat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, _, payloadSize := responseForWire(wire, domain, "1f")
+	if resp == nil {
+		t.Fatal("nil resp")
+	}
+	var id turbotunnel.ClientID
+	copy(id[:], "testclient")
+	ttConn := turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, time.Minute)
+	pkt := make([]byte, 215)
+	pkt[4] = 81
+	for i := 24; i < len(pkt); i++ {
+		pkt[i] = byte(i)
+	}
+	if _, err := ttConn.WriteTo(pkt, id); err != nil {
+		t.Fatal(err)
+	}
+	conn := &capturePacketConn{}
+	ch := make(chan *record, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- sendLoop(conn, "1f", ttConn, ch, 1000, newRzClients())
+	}()
+	ch <- &record{resp, &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 5353}, id, payloadSize}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		conn.mu.Lock()
+		n := len(conn.sent)
+		conn.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no response sent")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(ch)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	conn.mu.Lock()
+	sent := conn.sent[0]
+	conn.mu.Unlock()
+	if len(sent) > 512 {
+		t.Fatalf("response %d bytes exceeds initial allowed 512", len(sent))
+	}
+	msg, err := dns.MessageFromWireFormat(sent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Answer) != 1 || !bytes.Contains(msg.Answer[0].Data, pkt[24:100]) {
+		t.Fatalf("answer does not carry downstream packet: %x", msg.Answer)
 	}
 }

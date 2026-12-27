@@ -9,6 +9,7 @@ package main
 import (
 	"bytes"
 	"encoding/base32"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"log"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"www.bamsoftware.com/git/dnstt.git/dns"
@@ -35,29 +37,36 @@ const (
 	rrHTTPS  = 65
 )
 
-// modeQTypes lists QTYPEs a handler mode accepts. Answer RDATA is
-// encoded per QTYPE by encodeAnswer.
-func modeQTypes(mode string) map[uint16]bool {
+// modeQTypeAllowed reports whether a handler mode accepts qtype.
+// This is on the per-query hot path: a switch, not a freshly
+// allocated map per query (27 Dec 2026 CPU fix; a flood-polling
+// client sends >1000 queries/s and every allocation feeds GC).
+func modeQTypeAllowed(mode string, qtype uint16) bool {
 	switch mode {
 	case "hc", "auto":
-		return map[uint16]bool{rrTXT: true, rrNULL: true, rrDNSKEY: true, rrSVCB: true, rrHTTPS: true}
+		switch qtype {
+		case rrTXT, rrNULL, rrDNSKEY, rrSVCB, rrHTTPS:
+			return true
+		}
 	case "1": // HC TXT
-		return map[uint16]bool{rrTXT: true}
+		return qtype == rrTXT
 	case "2": // HC NULL
-		return map[uint16]bool{rrNULL: true}
+		return qtype == rrNULL
 	case "4": // HC FT (DNSKEY)
-		return map[uint16]bool{rrDNSKEY: true}
+		return qtype == rrDNSKEY
 	case "5": // HC RX (HTTPS)
-		return map[uint16]bool{rrHTTPS: true}
+		return qtype == rrHTTPS
 	case "6": // HC VX (SVCB)
-		return map[uint16]bool{rrSVCB: true}
+		return qtype == rrSVCB
 	case "1f":
-		return map[uint16]bool{rrTXT: true, rrNULL: true, rrA: true, rrAAAA: true,
-			rrNS: true, rrCNAME: true, rrMX: true, rrSRV: true,
-			rrSVCB: true, rrHTTPS: true}
+		switch qtype {
+		case rrTXT, rrNULL, rrA, rrAAAA, rrNS, rrCNAME, rrMX, rrSRV, rrSVCB, rrHTTPS:
+			return true
+		}
 	default: // upstream dnstt
-		return map[uint16]bool{rrTXT: true}
+		return qtype == rrTXT
 	}
+	return false
 }
 
 // payloadLimitFor caps downstream payload bytes for a QTYPE so the
@@ -189,17 +198,239 @@ func encodeAnswer(name dns.Name, qtype, class uint16, mode string, payload []byt
 	}
 }
 
+// --- fast response wire builder ---
+// WireFormat() builds a name-compression map with a String() key
+// per label suffix, and the old sendLoop called it repeatedly
+// inside trimBundle (once per trimmed packet plus once final):
+// ~31 us and 526 allocs per response in benchmarks. At >1000
+// flood polls/s that alone saturates a core on a small VPS
+// (182, 27 Dec 2026: slowdns 62-104% CPU). Responses here have a
+// fixed shape (one question, answer name = question name, at
+// most one OPT), so build the wire bytes directly in one
+// allocation and compute the exact length analytically for
+// trimming. Anything outside that shape falls back to
+// WireFormat.
+
+func txtRDataLen(n int) int {
+	if n == 0 {
+		return 1
+	}
+	return n + (n+254)/255
+}
+
+func nameRDataLen(n int) int {
+	if n == 0 {
+		return len("\x05dnstt\x07invalid\x00")
+	}
+	chars := (n*8 + 4) / 5 // base32, no padding
+	return chars + (chars+62)/63 + len("\x07invalid\x00")
+}
+
+// answerWireLen is the exact wire length of the Answer section
+// carrying a framed payload of n bytes (RR headers included).
+func answerWireLen(qtype uint16, mode string, n int) int {
+	switch qtype {
+	case rrA:
+		count := (n + 3) / 4
+		if count < 1 {
+			count = 1
+		}
+		return count * 16 // pointer+type+class+ttl+rdlen+4
+	case rrAAAA:
+		count := (n + 15) / 16
+		if count < 1 {
+			count = 1
+		}
+		return count * 28
+	case rrNULL:
+		return 12 + n
+	case rrDNSKEY:
+		return 12 + 24 + n
+	case rrSVCB, rrHTTPS:
+		marker := 0
+		if mode != "1f" {
+			marker = 1
+		}
+		return 12 + 7 + marker + n
+	case rrNS, rrCNAME:
+		return 12 + nameRDataLen(n)
+	case rrMX:
+		return 12 + 2 + nameRDataLen(n)
+	case rrSRV:
+		return 12 + 6 + nameRDataLen(n)
+	default: // rrTXT and anything else
+		return 12 + txtRDataLen(n)
+	}
+}
+
+func questionWireLen(q dns.Question) int {
+	n := 4 + 1 // qtype+qclass+root label
+	for _, label := range q.Name {
+		n += len(label) + 1
+	}
+	return n
+}
+
+// responseWireLen returns the exact response length, or ok=false
+// when the message is outside the fast-path shape.
+func responseWireLen(resp *dns.Message, mode string, payloadLen int, hasAnswer bool) (int, bool) {
+	if len(resp.Question) != 1 || len(resp.Authority) != 0 || len(resp.Answer) != 0 {
+		return 0, false
+	}
+	n := 12 + questionWireLen(resp.Question[0])
+	if hasAnswer {
+		n += answerWireLen(resp.Question[0].Type, mode, payloadLen)
+	}
+	for _, rr := range resp.Additional {
+		if rr.Type != dns.RRTypeOPT || len(rr.Name) != 0 {
+			return 0, false
+		}
+		n += 11 + len(rr.Data)
+	}
+	return n, true
+}
+
+func appendAnswerRData(dst []byte, qtype uint16, mode string, payload []byte) []byte {
+	switch qtype {
+	case rrNULL:
+		return append(dst, payload...)
+	case rrDNSKEY:
+		dst = append(dst, 0, 0, 3, 253)
+		dst = append(dst, "\x06dnskey\x07eprodev\x03org\x00"...)
+		return append(dst, payload...)
+	case rrSVCB, rrHTTPS:
+		vlen := len(payload)
+		if mode != "1f" {
+			vlen++
+		}
+		dst = append(dst, 0, 1, 0, 0xff, 0x00, byte(vlen>>8), byte(vlen))
+		if mode != "1f" {
+			dst = append(dst, 1)
+		}
+		return append(dst, payload...)
+	case rrNS, rrCNAME:
+		return append(dst, encodeNameRData(payload)...)
+	case rrMX:
+		dst = append(dst, 0, 0)
+		return append(dst, encodeNameRData(payload)...)
+	case rrSRV:
+		dst = append(dst, 0, 0, 0, 0, 0, 0)
+		return append(dst, encodeNameRData(payload)...)
+	default: // rrTXT
+		for len(payload) > 255 {
+			dst = append(dst, 255)
+			dst = append(dst, payload[:255]...)
+			payload = payload[255:]
+		}
+		dst = append(dst, byte(len(payload)))
+		return append(dst, payload...)
+	}
+}
+
+// buildResponseWire serializes resp with an Answer carrying
+// payload (hasAnswer=false: no Answer section, for error/empty
+// replies). Byte-identical to setting Answer=encodeAnswer(...)
+// and calling WireFormat for the shapes handled here; the
+// answer name is a compression pointer to the question name.
+func buildResponseWire(resp *dns.Message, mode string, payload []byte, hasAnswer bool) []byte {
+	total, ok := responseWireLen(resp, mode, len(payload), hasAnswer)
+	if !ok {
+		if hasAnswer && len(resp.Question) == 1 {
+			q := resp.Question[0]
+			resp.Answer = encodeAnswer(q.Name, q.Type, q.Class, mode, payload)
+		}
+		buf, err := resp.WireFormat()
+		if err != nil {
+			return nil
+		}
+		return buf
+	}
+	q := resp.Question[0]
+	anCount := 0
+	if hasAnswer {
+		anCount = 1
+		if q.Type == rrA {
+			anCount = (len(payload) + 3) / 4
+		} else if q.Type == rrAAAA {
+			anCount = (len(payload) + 15) / 16
+		}
+		if anCount < 1 {
+			anCount = 1
+		}
+	}
+	buf := make([]byte, 0, total)
+	buf = binary.BigEndian.AppendUint16(buf, resp.ID)
+	buf = binary.BigEndian.AppendUint16(buf, resp.Flags)
+	buf = binary.BigEndian.AppendUint16(buf, 1)
+	buf = binary.BigEndian.AppendUint16(buf, uint16(anCount))
+	buf = binary.BigEndian.AppendUint16(buf, 0)
+	buf = binary.BigEndian.AppendUint16(buf, uint16(len(resp.Additional)))
+	for _, label := range q.Name {
+		buf = append(buf, byte(len(label)))
+		buf = append(buf, label...)
+	}
+	buf = append(buf, 0)
+	buf = binary.BigEndian.AppendUint16(buf, q.Type)
+	buf = binary.BigEndian.AppendUint16(buf, q.Class)
+	if hasAnswer {
+		if q.Type == rrA || q.Type == rrAAAA {
+			chunk := 4
+			if q.Type == rrAAAA {
+				chunk = 16
+			}
+			rest := payload
+			for i := 0; i < anCount; i++ {
+				buf = append(buf, 0xc0, 0x0c)
+				buf = binary.BigEndian.AppendUint16(buf, q.Type)
+				buf = binary.BigEndian.AppendUint16(buf, q.Class)
+				buf = binary.BigEndian.AppendUint32(buf, responseTTL)
+				buf = binary.BigEndian.AppendUint16(buf, uint16(chunk))
+				n := chunk
+				if len(rest) < n {
+					n = len(rest)
+				}
+				buf = append(buf, rest[:n]...)
+				for j := n; j < chunk; j++ {
+					buf = append(buf, 0)
+				}
+				rest = rest[n:]
+			}
+		} else {
+			rdlen := answerWireLen(q.Type, mode, len(payload)) - 12
+			buf = append(buf, 0xc0, 0x0c)
+			buf = binary.BigEndian.AppendUint16(buf, q.Type)
+			buf = binary.BigEndian.AppendUint16(buf, q.Class)
+			buf = binary.BigEndian.AppendUint32(buf, responseTTL)
+			buf = binary.BigEndian.AppendUint16(buf, uint16(rdlen))
+			buf = appendAnswerRData(buf, q.Type, mode, payload)
+		}
+	}
+	for _, rr := range resp.Additional {
+		buf = append(buf, 0)
+		buf = binary.BigEndian.AppendUint16(buf, rr.Type)
+		buf = binary.BigEndian.AppendUint16(buf, rr.Class)
+		buf = binary.BigEndian.AppendUint32(buf, rr.TTL)
+		buf = binary.BigEndian.AppendUint16(buf, uint16(len(rr.Data)))
+		buf = append(buf, rr.Data...)
+	}
+	return buf
+}
+
 // --- demultiplexing PacketConn ---
 
 type rzHandler struct {
-	name     string
-	domain   dns.Name
-	privkey  []byte
-	upstream string
-	routes   map[string]string // WS path -> host:port (xray-route)
-	mode     string
-	forward  string // raw UDP forward target (DNSTT Xray), if set
-	queue    chan rzPacket
+	name   string
+	domain dns.Name
+	// domainWire is domain in lowercase wire form (length-prefixed
+	// labels + root), precomputed for allocation-free suffix
+	// matching in demuxWorker.
+	domainWire []byte
+	privkey    []byte
+	upstream   string
+	routes     map[string]string // WS path -> host:port (xray-route)
+	mode       string
+	forward    string // raw UDP forward target (DNSTT Xray), if set
+	queue      chan rzPacket
 }
 
 type rzPacket struct {
@@ -218,14 +449,20 @@ func (c *rzConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	if !ok {
 		return 0, nil, net.ErrClosed
 	}
-	return copy(p, pkt.buf), pkt.addr, nil
+	n := copy(p, pkt.buf)
+	putUDPBuf(pkt.buf)
+	return n, pkt.addr, nil
 }
 func (c *rzConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	capture("out", addr, p)
-	c.mu.Lock()
+	// net.UDPConn.WriteTo is safe for concurrent use; the old
+	// global mutex serialized every response from every handler
+	// behind one lock for no ordering guarantee UDP provides.
 	n, err := c.real.WriteTo(p, addr)
-	c.mu.Unlock()
-	dupComplete(c.real, c.mu, p)
+	// p was built fresh for this response and is never reused by
+	// the caller, so the duplicate cache can keep it as-is
+	// instead of copying ~1 KB per response.
+	dupCompleteOwned(c.real, c.mu, p, true)
 	return n, err
 }
 func (c *rzConn) Close() error                       { return nil }
@@ -233,6 +470,54 @@ func (c *rzConn) LocalAddr() net.Addr                { return c.real.LocalAddr()
 func (c *rzConn) SetDeadline(t time.Time) error      { return nil }
 func (c *rzConn) SetReadDeadline(t time.Time) error  { return nil }
 func (c *rzConn) SetWriteDeadline(t time.Time) error { return nil }
+
+// udpBufPool recycles 4096-byte read buffers. demuxWorker used
+// to allocate 4096 bytes plus an exact-size copy per query;
+// at flood-poll rates that churn feeds GC CPU.
+var udpBufPool = sync.Pool{New: func() interface{} {
+	b := make([]byte, 4096)
+	return &b
+}}
+
+func getUDPBuf() []byte {
+	return *udpBufPool.Get().(*[]byte)
+}
+
+func putUDPBuf(b []byte) {
+	if cap(b) != 4096 {
+		return
+	}
+	b = b[:4096]
+	udpBufPool.Put(&b)
+}
+
+// rateLimitedLogger keeps a hot-path log line from flooding the
+// journal (and burning CPU formatting it) thousands of times a
+// second when a queue fills under a query flood.
+type rateLimitedLogger struct {
+	last       atomic.Int64
+	suppressed atomic.Int64
+}
+
+func (l *rateLimitedLogger) Logf(format string, args ...interface{}) {
+	now := time.Now().UnixNano()
+	last := l.last.Load()
+	if now-last < int64(5*time.Second) {
+		l.suppressed.Add(1)
+		return
+	}
+	if !l.last.CompareAndSwap(last, now) {
+		l.suppressed.Add(1)
+		return
+	}
+	if n := l.suppressed.Swap(0); n > 0 {
+		log.Printf(format+" (suppressed %d similar)", append(args, n)...)
+	} else {
+		log.Printf(format, args...)
+	}
+}
+
+var queueFullLog rateLimitedLogger
 
 // --- duplicate query cache ---
 // Real clients/resolvers send thousands of duplicate queries; the
@@ -283,12 +568,101 @@ func dupSweepLoop() {
 	}
 }
 
+// questionWire is the result of a lightweight header+question
+// parse: no label allocations, unlike MessageFromWireFormat
+// (~5 us, 106 allocs). demux and the duplicate cache only need
+// ID, QTYPE and the raw QNAME; the handler's recvLoop still does
+// the full parse once for queries that reach it.
+type questionWire struct {
+	id     uint16
+	qtype  uint16
+	name   []byte // wire form, length-prefixed labels + root
+	labels [32]int
+	nLabel int
+}
+
+// parseQuestionWire parses header + first question. ok=false for
+// anything malformed, compressed, or not exactly one question;
+// callers drop those exactly as the old full parse did.
+func parseQuestionWire(buf []byte) (questionWire, bool) {
+	var qw questionWire
+	if len(buf) < 12+5 {
+		return qw, false
+	}
+	if binary.BigEndian.Uint16(buf[4:6]) != 1 { // QDCOUNT
+		return qw, false
+	}
+	qw.id = binary.BigEndian.Uint16(buf[0:2])
+	off := 12
+	for {
+		if off >= len(buf) {
+			return qw, false
+		}
+		l := int(buf[off])
+		if l == 0 {
+			off++
+			break
+		}
+		if l > 63 || off+1+l > len(buf) || qw.nLabel >= len(qw.labels) {
+			return qw, false
+		}
+		qw.labels[qw.nLabel] = off - 12
+		qw.nLabel++
+		off += 1 + l
+		if off-12 > 255 {
+			return qw, false
+		}
+	}
+	if off+4 > len(buf) {
+		return qw, false
+	}
+	qw.name = buf[12:off]
+	qw.qtype = binary.BigEndian.Uint16(buf[off : off+2])
+	return qw, true
+}
+
+// dupKeyWire builds the duplicate-cache key from a parsed
+// question: ID + QTYPE + lowercase wire QNAME, one allocation.
+// The old key used fmt.Sprintf + Name.String() (10 allocs) and
+// dupComplete re-parsed the whole response to rebuild it.
+func dupKeyWire(qw questionWire) string {
+	var b strings.Builder
+	b.Grow(4 + len(qw.name))
+	b.WriteByte(byte(qw.id >> 8))
+	b.WriteByte(byte(qw.id))
+	b.WriteByte(byte(qw.qtype >> 8))
+	b.WriteByte(byte(qw.qtype))
+	for _, c := range qw.name {
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
 func dupKey(msg *dns.Message) string {
 	if len(msg.Question) != 1 {
 		return ""
 	}
 	q := msg.Question[0]
-	return fmt.Sprintf("%d/%d/%s", msg.ID, q.Type, q.Name.String())
+	var b strings.Builder
+	b.Grow(4 + questionWireLen(q))
+	b.WriteByte(byte(msg.ID >> 8))
+	b.WriteByte(byte(msg.ID))
+	b.WriteByte(byte(q.Type >> 8))
+	b.WriteByte(byte(q.Type))
+	for _, label := range q.Name {
+		b.WriteByte(byte(len(label)))
+		for _, c := range label {
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			b.WriteByte(c)
+		}
+	}
+	b.WriteByte(0)
+	return b.String()
 }
 
 // dupCheck returns true if the packet was a duplicate and has been
@@ -298,9 +672,8 @@ func dupCheck(real net.PacketConn, mu *sync.Mutex, key string, addr net.Addr) bo
 		return false
 	}
 	dupSweepOnce.Do(func() { go dupSweepLoop() })
-	dupCache.Lock()
-	defer dupCache.Unlock()
 	now := time.Now()
+	dupCache.Lock()
 	e, ok := dupCache.m[key]
 	if ok && e.done && now.After(e.expiry) {
 		delete(dupCache.m, key)
@@ -310,18 +683,19 @@ func dupCheck(real net.PacketConn, mu *sync.Mutex, key string, addr net.Addr) bo
 		if len(dupCache.m) >= dupCacheMax {
 			// Cache full: handle this query normally without
 			// caching it, rather than growing without bound.
+			dupCache.Unlock()
 			return false
 		}
 		dupCache.m[key] = &dupEntry{created: now, expiry: now.Add(30 * time.Second)}
+		dupCache.Unlock()
 		return false
 	}
 	if e.done {
 		resp := e.resp
-		go func() {
-			mu.Lock()
-			real.WriteTo(resp, addr)
-			mu.Unlock()
-		}()
+		dupCache.Unlock()
+		// Replay directly instead of spawning a goroutine per
+		// duplicate copy.
+		real.WriteTo(resp, addr)
 		return true
 	}
 	// Coalesce: duplicate copies arriving while the first query is
@@ -330,18 +704,23 @@ func dupCheck(real net.PacketConn, mu *sync.Mutex, key string, addr net.Addr) bo
 	if len(e.waiters) < 64 {
 		e.waiters = append(e.waiters, addr)
 	}
+	dupCache.Unlock()
 	return true
 }
 
 func dupComplete(real net.PacketConn, mu *sync.Mutex, buf []byte) {
-	msg, err := dns.MessageFromWireFormat(buf)
-	if err != nil {
+	dupCompleteOwned(real, mu, buf, false)
+}
+
+// dupCompleteOwned records a finished response for duplicate
+// replay. owned=true means buf will never be reused or mutated
+// by the caller, so it is kept without copying.
+func dupCompleteOwned(real net.PacketConn, mu *sync.Mutex, buf []byte, owned bool) {
+	qw, ok := parseQuestionWire(buf)
+	if !ok {
 		return
 	}
-	key := dupKey(&msg)
-	if key == "" {
-		return
-	}
+	key := dupKeyWire(qw)
 	dupCache.Lock()
 	e, ok := dupCache.m[key]
 	if !ok || e.done {
@@ -349,15 +728,17 @@ func dupComplete(real net.PacketConn, mu *sync.Mutex, buf []byte) {
 		return
 	}
 	e.done = true
-	e.resp = append([]byte(nil), buf...)
+	if owned {
+		e.resp = buf
+	} else {
+		e.resp = append([]byte(nil), buf...)
+	}
 	e.expiry = time.Now().Add(4 * time.Second)
 	waiters := e.waiters
 	e.waiters = nil
 	dupCache.Unlock()
 	for _, addr := range waiters {
-		mu.Lock()
 		real.WriteTo(buf, addr)
-		mu.Unlock()
 	}
 }
 
@@ -385,6 +766,64 @@ func capture(dir string, addr net.Addr, buf []byte) {
 	f.Close()
 }
 
+// domainWireForm returns domain in lowercase wire form.
+func domainWireForm(domain dns.Name) []byte {
+	n := 1
+	for _, label := range domain {
+		n += len(label) + 1
+	}
+	buf := make([]byte, 0, n)
+	for _, label := range domain {
+		buf = append(buf, byte(len(label)))
+		for _, c := range label {
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf = append(buf, c)
+		}
+	}
+	return append(buf, 0)
+}
+
+// matchHandler picks the handler whose domain is the longest
+// label-boundary suffix of the question name, comparing raw
+// wire bytes case-insensitively with no allocations. The old
+// code full-parsed every query here and TrimSuffix allocated a
+// lowercase copy of every label for every handler.
+func matchHandler(qw questionWire, handlers []*rzHandler) *rzHandler {
+	var best *rzHandler
+	for _, h := range handlers {
+		dw := h.domainWire
+		if len(dw) == 0 || len(dw) > len(qw.name) {
+			continue
+		}
+		off := len(qw.name) - len(dw)
+		// Suffix must start at a label boundary (or be the
+		// whole name), not inside a label.
+		boundary := off == 0
+		for i := 0; i < qw.nLabel && !boundary; i++ {
+			boundary = qw.labels[i] == off
+		}
+		if !boundary {
+			continue
+		}
+		match := true
+		for i, c := range qw.name[off:] {
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != dw[i] {
+				match = false
+				break
+			}
+		}
+		if match && (best == nil || len(dw) > len(best.domainWire)) {
+			best = h
+		}
+	}
+	return best
+}
+
 // demuxLoop reads the real UDP socket and routes each DNS packet to
 // the handler whose domain is the longest suffix of the QNAME.
 // Forward handlers relay raw to their UDP target and back.
@@ -397,6 +836,11 @@ func capture(dir string, addr net.Addr, buf []byte) {
 // net.UDPConn ReadFrom is safe for concurrent use; KCP tolerates
 // the slight query reordering.
 func demuxLoop(real net.PacketConn, handlers []*rzHandler, mu *sync.Mutex) error {
+	for _, h := range handlers {
+		if h.domainWire == nil {
+			h.domainWire = domainWireForm(h.domain)
+		}
+	}
 	errCh := make(chan error, 4)
 	for i := 0; i < 4; i++ {
 		go func() { errCh <- demuxWorker(real, handlers, mu) }()
@@ -406,26 +850,21 @@ func demuxLoop(real net.PacketConn, handlers []*rzHandler, mu *sync.Mutex) error
 
 func demuxWorker(real net.PacketConn, handlers []*rzHandler, mu *sync.Mutex) error {
 	for {
-		buf := make([]byte, 4096)
+		buf := getUDPBuf()
 		n, addr, err := real.ReadFrom(buf)
 		if err != nil {
+			putUDPBuf(buf)
 			return err
 		}
 		buf = buf[:n]
-		query, err := dns.MessageFromWireFormat(buf)
-		if err != nil || len(query.Question) != 1 {
+		qw, ok := parseQuestionWire(buf)
+		if !ok {
+			putUDPBuf(buf)
 			continue
 		}
-		qname := query.Question[0].Name
-		var best *rzHandler
-		for _, h := range handlers {
-			if _, ok := qname.TrimSuffix(h.domain); ok {
-				if best == nil || len(h.domain) > len(best.domain) {
-					best = h
-				}
-			}
-		}
+		best := matchHandler(qw, handlers)
 		if best == nil {
+			putUDPBuf(buf)
 			continue
 		}
 		capture("in", addr, buf)
@@ -435,21 +874,22 @@ func demuxWorker(real net.PacketConn, handlers []*rzHandler, mu *sync.Mutex) err
 		// identical response instead of being forwarded to Xray
 		// again and again, which floods the operator resolver and
 		// drowns the real data ("bengong").
-		if dupCheck(real, mu, dupKey(&query), addr) {
+		if dupCheck(real, mu, dupKeyWire(qw), addr) {
+			putUDPBuf(buf)
 			continue
 		}
 		if best.forward != "" {
 			forwardUDP(real, mu, best.forward, buf, addr)
+			putUDPBuf(buf)
 			continue
 		}
-		// Queue an exact-size copy: retaining the 4096-byte read
-		// buffer per queued packet wastes memory when queues fill.
-		pkt := make([]byte, n)
-		copy(pkt, buf)
 		select {
-		case best.queue <- rzPacket{pkt, addr}:
+		case best.queue <- rzPacket{buf, addr}:
+			// Buffer ownership passes to rzConn.ReadFrom,
+			// which returns it to the pool.
 		default:
-			log.Printf("%s: queue full, dropping query", best.name)
+			queueFullLog.Logf("%s: queue full, dropping query", best.name)
+			putUDPBuf(buf)
 		}
 	}
 }
@@ -519,7 +959,7 @@ var fwdDial = func(target string) (fwdConn, error) {
 }
 
 // fwdGet returns the session for key, creating it if needed and
-// evicting the least recently used sessions beyond the cap.
+// evicting approximately least recently used sessions beyond the cap.
 // Caller must hold fwdSessions.Lock; evicted connections are
 // returned so the caller can close them after unlocking.
 func fwdGet(key, target string, now time.Time) (*fwdSession, bool, []fwdConn, error) {
@@ -539,9 +979,20 @@ func fwdGet(key, target string, now time.Time) (*fwdSession, bool, []fwdConn, er
 		var oldest *fwdSession
 		oldestPendingKey := ""
 		var oldestPending *fwdSession
+		// Approximate LRU: sample at most 64 sessions (map
+		// iteration starts at a random bucket) instead of
+		// scanning all 4096 under the global lock for every new
+		// resolver address; resolver ports rotate, so at cap the
+		// full scan ran hundreds of times a second and blocked
+		// every forward handler (27 Dec 2026 CPU fix).
+		sampled := 0
 		for k, s := range fwdSessions.m {
 			if k == key {
 				continue
+			}
+			sampled++
+			if sampled > 64 {
+				break
 			}
 			if s.pending > 0 {
 				if oldestPending == nil || s.lastUsed.Before(oldestPending.lastUsed) {
@@ -604,9 +1055,7 @@ func forwardUDP(real net.PacketConn, mu *sync.Mutex, target string, buf []byte, 
 				}
 				fwdSessions.Unlock()
 				capture("out", addr, resp[:n])
-				mu.Lock()
 				real.WriteTo(resp[:n], addr)
-				mu.Unlock()
 				// Complete the duplicate-cache entry so coalesced
 				// copies of this query get the identical response.
 				dupComplete(real, mu, resp[:n])

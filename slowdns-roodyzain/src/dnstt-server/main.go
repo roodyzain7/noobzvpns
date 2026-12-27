@@ -46,7 +46,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"log"
 	"net"
 	"os"
@@ -318,11 +317,25 @@ func acceptSessions(ln *kcp.Listener, privkey []byte, mtu int, upstream string, 
 		// maximum of local and remote static windows).
 		conn.SetNoDelay(
 			0,  // default nodelay
-			10, // interval 10 ms, like the reference 1FTunnel server
-			0,  // default resend
-			1,  // nc=1 => congestion window off
+			30, // interval 30 ms (was 10): flush() scans the whole
+			// send buffer, and at flood-poll rates the 10 ms timer
+			// plus per-ACK/per-Write flushes saturated a core on
+			// 182 (27 Dec 2026). 30 ms is invisible over DNS RTT
+			// and the RTO floor is 100 ms.
+			0, // default resend
+			1, // nc=1 => congestion window off
 		)
-		conn.SetWindowSize(4096, 4096)
+		// Coalesce bulk writes until the next update tick instead
+		// of flushing (full send-buffer scan) on every Write;
+		// noise chunks writes at 4096 bytes, so a download paid
+		// ~256 flush scans per MB.
+		conn.SetWriteDelay(true)
+		// Window 2048 (was 4096): parse_fastack/flush scan O(window)
+		// per ACK/flush, so halving the window halves that CPU.
+		// 2048x191B = ~390 KB in flight still covers SlowDNS
+		// bandwidth-delay; receive window 1024 is plenty for the
+		// small upstream direction.
+		conn.SetWindowSize(2048, 1024)
 		if rc := conn.SetMtu(mtu); !rc {
 			panic(rc)
 		}
@@ -339,41 +352,61 @@ func acceptSessions(ln *kcp.Listener, privkey []byte, mtu int, upstream string, 
 	}
 }
 
-// nextPacket reads the next length-prefixed packet from r, ignoring padding. It
-// returns a nil error only when a packet was read successfully. It returns
-// io.EOF only when there were 0 bytes remaining to read from r. It returns
-// io.ErrUnexpectedEOF when EOF occurs in the middle of an encoded packet.
+// nextPacketAt reads the next length-prefixed packet from
+// payload starting at off, ignoring padding, and returns it as a
+// sub-slice (no allocation; the caller copies what it keeps)
+// plus the offset just past it. ok=false when no complete packet
+// remains.
 //
 // The prefixing scheme is as follows. A length prefix L < 0xe0 means a data
 // packet of L bytes. A length prefix L >= 0xe0 means padding of L - 0xe0 bytes
 // (not counting the length of the length prefix itself).
-func nextPacket(r *bytes.Reader) ([]byte, error) {
-	// Convert io.EOF to io.ErrUnexpectedEOF.
-	eof := func(err error) error {
-		if err == io.EOF {
-			err = io.ErrUnexpectedEOF
-		}
-		return err
-	}
-
-	for {
-		prefix, err := r.ReadByte()
-		if err != nil {
-			// We may return a real io.EOF only here.
-			return nil, err
-		}
+func nextPacketAt(payload []byte, off int) (pkt []byte, next int, ok bool) {
+	for off < len(payload) {
+		prefix := payload[off]
+		off++
 		if prefix >= 224 {
-			paddingLen := prefix - 224
-			_, err := io.CopyN(ioutil.Discard, r, int64(paddingLen))
-			if err != nil {
-				return nil, eof(err)
+			off += int(prefix - 224)
+			if off > len(payload) {
+				return nil, off, false
 			}
-		} else {
-			p := make([]byte, int(prefix))
-			_, err = io.ReadFull(r, p)
-			return p, eof(err)
+			continue
+		}
+		end := off + int(prefix)
+		if end > len(payload) {
+			return nil, off, false
+		}
+		return payload[off:end], end, true
+	}
+	return nil, off, false
+}
+
+// trimNameSuffix is dns.Name.TrimSuffix without allocating a
+// lowercase copy of every label on every query.
+func trimNameSuffix(name, suffix dns.Name) (dns.Name, bool) {
+	if len(name) < len(suffix) {
+		return nil, false
+	}
+	split := len(name) - len(suffix)
+	for i, label := range suffix {
+		other := name[split+i]
+		if len(other) != len(label) {
+			return nil, false
+		}
+		for j, c := range label {
+			o := other[j]
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if 'A' <= o && o <= 'Z' {
+				o += 'a' - 'A'
+			}
+			if c != o {
+				return nil, false
+			}
 		}
 	}
+	return name[:split], true
 }
 
 // responseFor constructs a response dns.Message that is appropriate for query.
@@ -462,7 +495,7 @@ func responseFor(query *dns.Message, domain dns.Name, mode string) (*dns.Message
 	// all that comes before the domain if it does. If it does not, we will
 	// return RcodeNameError below, but prefer to return RcodeFormatError
 	// for payload size if that applies as well.
-	prefix, ok := question.Name.TrimSuffix(domain)
+	prefix, ok := trimNameSuffix(question.Name, domain)
 	if !ok {
 		// Not a name we are authoritative for.
 		resp.Flags |= dns.RcodeNameError
@@ -478,7 +511,7 @@ func responseFor(query *dns.Message, domain dns.Name, mode string) (*dns.Message
 		return resp, nil, payloadSize
 	}
 
-	if !modeQTypes(mode)[question.Type] {
+	if !modeQTypeAllowed(mode, question.Type) {
 		resp.Flags |= dns.RcodeNameError
 		// No log message here; it's common for recursive resolvers to
 		// send NS or A queries when the client only asked for a TXT. I
@@ -488,7 +521,21 @@ func responseFor(query *dns.Message, domain dns.Name, mode string) (*dns.Message
 		return resp, nil, payloadSize
 	}
 
-	encoded := bytes.ToUpper(bytes.Join(prefix, nil))
+	// Join prefix labels uppercased in one allocation (was
+	// bytes.Join + bytes.ToUpper: two allocations and copies).
+	encLen := 0
+	for _, label := range prefix {
+		encLen += len(label)
+	}
+	encoded := make([]byte, 0, encLen)
+	for _, label := range prefix {
+		for _, c := range label {
+			if 'a' <= c && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			encoded = append(encoded, c)
+		}
+	}
 	payload := make([]byte, base32Encoding.DecodedLen(len(encoded)))
 	n, err := base32Encoding.Decode(payload, encoded)
 	if err != nil {
@@ -504,6 +551,185 @@ func responseFor(query *dns.Message, domain dns.Name, mode string) (*dns.Message
 	// caps each response at the advertised size (512 without EDNS)
 	// and grows adaptively only within that cap.
 	return resp, payload, payloadSize
+}
+
+// skipWireName returns the offset just past a possibly
+// compressed DNS name at off, or -1 if malformed.
+func skipWireName(buf []byte, off int) int {
+	for {
+		if off >= len(buf) {
+			return -1
+		}
+		l := int(buf[off])
+		switch {
+		case l == 0:
+			return off + 1
+		case l >= 0xc0:
+			if off+2 > len(buf) {
+				return -1
+			}
+			return off + 2
+		case l > 63:
+			return -1
+		default:
+			off += 1 + l
+			if off > len(buf) {
+				return -1
+			}
+		}
+	}
+}
+
+// skipWireRRs skips count resource records starting at off.
+func skipWireRRs(buf []byte, off, count int) int {
+	for i := 0; i < count; i++ {
+		off = skipWireName(buf, off)
+		if off < 0 || off+10 > len(buf) {
+			return -1
+		}
+		rdlen := int(binary.BigEndian.Uint16(buf[off+8 : off+10]))
+		off += 10 + rdlen
+		if off > len(buf) {
+			return -1
+		}
+	}
+	return off
+}
+
+// responseForWire is responseFor on raw wire bytes, without the
+// full MessageFromWireFormat parse (~5 us, 106 allocs) that
+// recvLoop paid per query on top of demux. It returns resp=nil
+// for malformed packets and non-queries (drop, no response),
+// matching recvLoop's old parse-error/QR behavior. The question
+// name is copied once; labels slice into that copy, so the
+// record stays valid after the read buffer is reused.
+func responseForWire(buf []byte, domain dns.Name, mode string) (*dns.Message, []byte, int) {
+	qw, ok := parseQuestionWire(buf)
+	if !ok {
+		return nil, nil, 512
+	}
+	flags := binary.BigEndian.Uint16(buf[2:4])
+	if flags&0x8000 != 0 {
+		return nil, nil, 512
+	}
+	anCount := int(binary.BigEndian.Uint16(buf[6:8]))
+	nsCount := int(binary.BigEndian.Uint16(buf[8:10]))
+	arCount := int(binary.BigEndian.Uint16(buf[10:12]))
+	off := 12 + len(qw.name) + 4
+	qtype := qw.qtype
+	qclass := binary.BigEndian.Uint16(buf[off-2 : off])
+	off = skipWireRRs(buf, off, anCount+nsCount)
+	if off < 0 {
+		return nil, nil, 512
+	}
+	// Scan Additional for OPT, validating section bounds and
+	// trailing bytes like the full parser did.
+	type optInfo struct {
+		class uint16
+		ttl   uint32
+	}
+	var opts []optInfo
+	for i := 0; i < arCount; i++ {
+		nameOff := off
+		off = skipWireName(buf, off)
+		if off < 0 || off+10 > len(buf) {
+			return nil, nil, 512
+		}
+		rrType := binary.BigEndian.Uint16(buf[off : off+2])
+		rrClass := binary.BigEndian.Uint16(buf[off+2 : off+4])
+		rrTTL := binary.BigEndian.Uint32(buf[off+4 : off+8])
+		rdlen := int(binary.BigEndian.Uint16(buf[off+8 : off+10]))
+		off += 10
+		if off+rdlen > len(buf) {
+			return nil, nil, 512
+		}
+		if rrType == dns.RRTypeOPT {
+			// OPT name must be root; a non-root OPT is just an
+			// unknown RR to the old code path too (it only
+			// checked Type), so keep that behavior.
+			_ = nameOff
+			opts = append(opts, optInfo{rrClass, rrTTL})
+		}
+		off += rdlen
+	}
+	if off != len(buf) {
+		return nil, nil, 512
+	}
+
+	// Copy the question name once; labels slice into the copy.
+	nameCopy := append([]byte(nil), qw.name...)
+	var labels dns.Name
+	for i := 0; i < qw.nLabel; i++ {
+		start := qw.labels[i]
+		l := int(nameCopy[start])
+		labels = append(labels, nameCopy[start+1:start+1+l])
+	}
+	resp := &dns.Message{
+		ID:    qw.id,
+		Flags: 0x8000,
+		Question: []dns.Question{
+			{Name: labels, Type: qtype, Class: qclass},
+		},
+	}
+	payloadSize := 0
+	for _, opt := range opts {
+		if len(resp.Additional) != 0 {
+			resp.Flags |= dns.RcodeFormatError
+			log.Printf("FORMERR: more than one OPT RR")
+			return resp, nil, payloadSize
+		}
+		resp.Additional = append(resp.Additional, dns.RR{
+			Name: dns.Name{}, Type: dns.RRTypeOPT, Class: 4096, TTL: 0, Data: []byte{},
+		})
+		version := (opt.ttl >> 16) & 0xff
+		if version != 0 {
+			resp.Flags |= dns.ExtendedRcodeBadVers & 0xf
+			resp.Additional[0].TTL = (dns.ExtendedRcodeBadVers >> 4) << 24
+			log.Printf("BADVERS: EDNS version %d != 0", version)
+			return resp, nil, payloadSize
+		}
+		payloadSize = int(opt.class)
+	}
+	if payloadSize < 512 {
+		payloadSize = 512
+	}
+	prefix, ok := trimNameSuffix(labels, domain)
+	if !ok {
+		resp.Flags |= dns.RcodeNameError
+		log.Printf("NXDOMAIN: not authoritative for %s", labels)
+		return resp, nil, payloadSize
+	}
+	resp.Flags |= 0x0400 // AA = 1
+	if opcode := (flags >> 11) & 0xf; opcode != 0 {
+		resp.Flags |= dns.RcodeNotImplemented
+		log.Printf("NOTIMPL: unrecognized OPCODE %d", opcode)
+		return resp, nil, payloadSize
+	}
+	if !modeQTypeAllowed(mode, qtype) {
+		resp.Flags |= dns.RcodeNameError
+		return resp, nil, payloadSize
+	}
+	encLen := 0
+	for _, label := range prefix {
+		encLen += len(label)
+	}
+	encoded := make([]byte, 0, encLen)
+	for _, label := range prefix {
+		for _, c := range label {
+			if 'a' <= c && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			encoded = append(encoded, c)
+		}
+	}
+	payload := make([]byte, base32Encoding.DecodedLen(len(encoded)))
+	n, err := base32Encoding.Decode(payload, encoded)
+	if err != nil {
+		resp.Flags |= dns.RcodeNameError
+		log.Printf("NXDOMAIN: base32 decoding: %v", err)
+		return resp, nil, payloadSize
+	}
+	return resp, payload[:n], payloadSize
 }
 
 // record represents a DNS message appropriate for a response to a previously
@@ -599,24 +825,30 @@ func resetStaleLocked(st *rzClientState, now time.Time) {
 	st.pending = nil
 }
 
-func (c *rzClients) get(id turbotunnel.ClientID) *rzClientState {
+// allowedFor returns the client's adaptive response size,
+// creating/resetting state and applying stall decay, all under
+// one lock acquisition (sendLoop used to lock three times here:
+// get, decay, read allowed).
+func (c *rzClients) allowedFor(id turbotunnel.ClientID) (allowed, stalls int, decayed bool) {
+	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	st, ok := c.m[id]
 	if !ok {
 		if len(c.m) > 4096 {
 			for k, v := range c.m {
-				if time.Since(v.lastSeen) > 10*time.Minute {
+				if now.Sub(v.lastSeen) > 10*time.Minute {
 					delete(c.m, k)
 				}
 			}
 		}
-		st = &rzClientState{allowed: 512, proven: 512 - growthStep, lastProgress: time.Now()}
+		st = &rzClientState{allowed: 512, proven: 512 - growthStep, lastProgress: now}
 		c.m[id] = st
 	}
-	resetStaleLocked(st, time.Now())
-	st.lastSeen = time.Now()
-	return st
+	resetStaleLocked(st, now)
+	st.lastSeen = now
+	decayed = decayOnStall(st, now)
+	return st.allowed, st.stalls, decayed
 }
 
 type proofEntry struct {
@@ -653,7 +885,7 @@ func (c *rzClients) recordSent(id turbotunnel.ClientID, bundle [][]byte, size in
 	st.lastSent = size
 	st.proofs = append(st.proofs, proofEntry{maxSn, size})
 	if len(st.proofs) > 256 {
-		st.proofs = st.proofs[len(st.proofs)-256:]
+		st.proofs = append(st.proofs[:0], st.proofs[len(st.proofs)-256:]...)
 	}
 }
 
@@ -671,8 +903,9 @@ func (c *rzClients) noteUna(id turbotunnel.ClientID, p []byte) {
 	if !ok {
 		return
 	}
-	resetStaleLocked(st, time.Now())
-	st.lastSeen = time.Now()
+	now := time.Now()
+	resetStaleLocked(st, now)
+	st.lastSeen = now
 	if !st.unaInit {
 		st.unaInit = true
 		st.lastUna = una
@@ -680,7 +913,6 @@ func (c *rzClients) noteUna(id turbotunnel.ClientID, p []byte) {
 	}
 	if int32(una-st.lastUna) > 0 {
 		st.lastUna = una
-		now := time.Now()
 		st.lastProgress = now
 		credited := 0
 		kept := st.proofs[:0]
@@ -839,6 +1071,8 @@ func maxEncodedFor(limit int) int {
 	return v
 }
 
+var parseLog rateLimitedLogger
+
 // recvLoop repeatedly calls dnsConn.ReadFrom, extracts the packets contained in
 // the incoming DNS queries, and puts them on ttConn's incoming queue. Whenever
 // a query calls for a response, constructs a partial response and passes it to
@@ -851,14 +1085,10 @@ func recvLoop(domain dns.Name, mode string, dnsConn net.PacketConn, ttConn *turb
 			return err
 		}
 
-		// Got a UDP packet. Try to parse it as a DNS message.
-		query, err := dns.MessageFromWireFormat(buf[:n])
-		if err != nil {
-			log.Printf("cannot parse DNS query: %v", err)
-			continue
-		}
-
-		resp, payload, payloadSize := responseFor(&query, domain, mode)
+		// Got a UDP packet. Parse header/question/OPT on the
+		// wire; the full DNS parse per query was a major CPU/GC
+		// cost under flood polling (27 Dec 2026).
+		resp, payload, payloadSize := responseForWire(buf[:n], domain, mode)
 		// Extract the ClientID from the payload.
 		var clientID turbotunnel.ClientID
 		n = copy(clientID[:], payload)
@@ -866,21 +1096,24 @@ func recvLoop(domain dns.Name, mode string, dnsConn net.PacketConn, ttConn *turb
 		if n == len(clientID) {
 			// Discard padding and pull out the packets contained in
 			// the payload.
-			r := bytes.NewReader(payload)
+			off := 0
 			for {
-				p, err := nextPacket(r)
-				if err != nil {
+				var p []byte
+				var ok bool
+				p, off, ok = nextPacketAt(payload, off)
+				if !ok {
 					break
 				}
 				clients.noteUna(clientID, p)
-				// Feed the incoming packet to KCP.
+				// Feed the incoming packet to KCP (QueueIncoming
+				// copies, so the sub-slice is safe to pass).
 				ttConn.QueueIncoming(p, clientID)
 			}
 		} else {
 			// Payload is not long enough to contain a ClientID.
 			if resp != nil && resp.Rcode() == dns.RcodeNoError {
 				resp.Flags |= dns.RcodeNameError
-				log.Printf("NXDOMAIN: %d bytes are too short to contain a ClientID", n)
+				parseLog.Logf("NXDOMAIN: %d bytes are too short to contain a ClientID", n)
 			}
 		}
 		// If a response is called for, pass it to sendLoop via the channel.
@@ -902,6 +1135,12 @@ func recvLoop(domain dns.Name, mode string, dnsConn net.PacketConn, ttConn *turb
 // fit while keeping the total size under maxEncodedPayload, then sends it.
 func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePacketConn, ch <-chan *record, maxEncodedPayload int, clients *rzClients) error {
 	var nextRec *record
+	// One timer per sendLoop, reused: allocating a timer per
+	// query at flood-poll rates feeds GC.
+	timer := time.NewTimer(maxResponseDelay)
+	if !timer.Stop() {
+		<-timer.C
+	}
 	for {
 		rec := nextRec
 		nextRec = nil
@@ -915,25 +1154,19 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 		}
 
 		payloadLen := 0
-		var bundle [][]byte
+		bundle := make([][]byte, 0, 8)
 		allowed := 0
 		if rec.Resp.Rcode() == dns.RcodeNoError && len(rec.Resp.Question) == 1 {
 			// If it's a non-error response, we can fill the Answer
 			// section with downstream packets.
-			st := clients.get(rec.ClientID)
-			clients.mu.Lock()
-			if decayOnStall(st, time.Now()) {
-				log.Printf("client %x: no ACK progress (stall %d), response size decayed to %d", rec.ClientID[:4], st.stalls, st.allowed)
+			var stalls int
+			var decayed bool
+			allowed, stalls, decayed = clients.allowedFor(rec.ClientID)
+			if decayed {
+				log.Printf("client %x: no ACK progress (stall %d), response size decayed to %d", rec.ClientID[:4], stalls, allowed)
 			}
-			allowed = st.allowed
-			clients.mu.Unlock()
 			allowed = capAllowed(allowed, rec.PayloadSize)
-			questionWire := 4 // QTYPE + QCLASS
-			for _, label := range rec.Resp.Question[0].Name {
-				questionWire += len(label) + 1
-			}
-			questionWire++ // terminating null label
-			limit := payloadLimitFor(rec.Resp.Question[0].Type, allowed, questionWire)
+			limit := payloadLimitFor(rec.Resp.Question[0].Type, allowed, questionWireLen(rec.Resp.Question[0]))
 			// Packets trimmed off an earlier overflowing bundle
 			// go first, ahead of the outgoing queue.
 			var leftover [][]byte
@@ -946,59 +1179,58 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 				bundle = append(bundle, p)
 			}
 			clients.addPending(rec.ClientID, leftover)
-			// We loop and bundle as many packets from OutgoingQueue
-			// into the response as will fit. Any packet that would
-			// overflow the capacity of the DNS response, we stash
-			// to be bundled into a future response.
-			timer := time.NewTimer(maxResponseDelay)
-			timerExpired := false
-			for {
+			// Fetch queue channels once per record: Unstash and
+			// OutgoingQueue each take the RemoteMap lock and
+			// heap.Fix, and the old loop called both per packet.
+			unstash := ttConn.Unstash(rec.ClientID)
+			outgoing := ttConn.OutgoingQueue(rec.ClientID)
+			if len(bundle) == 0 {
+				// Wait for the first packet only, up to
+				// maxResponseDelay or the next query.
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(maxResponseDelay)
 				var p []byte
-				unstash := ttConn.Unstash(rec.ClientID)
-				outgoing := ttConn.OutgoingQueue(rec.ClientID)
-				// Prioritize taking a packet first from the
-				// stash, then from the outgoing queue, then
-				// finally check for the expiration of the timer
-				// or for a receive on ch (indicating a new
-				// query that we must respond to).
+				select {
+				case p = <-unstash:
+				case p = <-outgoing:
+				case <-timer.C:
+				case nextRec = <-ch:
+				}
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				if len(p) > 0 {
+					limit -= 2 + len(p)
+					bundle = append(bundle, p)
+				}
+			}
+			// Drain further packets that are already queued.
+			// The old loop re-armed a 0 timer and selected among
+			// unstash/outgoing/timer/nextRec, so it could stop
+			// bundling at random even with data ready; a plain
+			// nonblocking drain is fuller and cheaper.
+			for len(bundle) > 0 {
+				var p []byte
 				select {
 				case p = <-unstash:
 				default:
 					select {
-					case p = <-unstash:
 					case p = <-outgoing:
 					default:
-						select {
-						case p = <-unstash:
-						case p = <-outgoing:
-						case <-timer.C:
-							timerExpired = true
-						case nextRec = <-ch:
-						}
 					}
 				}
-				// We wait for the first packet in a bundle
-				// only. The second and later packets must be
-				// immediately available or they will be omitted
-				// from this bundle.
-				if !timerExpired && !timer.Stop() {
-					<-timer.C
-				}
-				timer.Reset(0)
-				timerExpired = false
-
 				if len(p) == 0 {
-					// timer expired or receive on ch, we
-					// are done with this response.
 					break
 				}
-
-				limit -= 2 + len(p)
-				if len(bundle) == 0 {
-					// No packet length check for the first
-					// packet; trimBundle below fits it to
-					// the cap or it is dropped alone.
-				} else if limit < 0 {
+				if limit-(2+len(p)) < 0 {
 					// Stash this packet to send in the next
 					// response. With parallel sendLoops the
 					// one-element stash may already be taken
@@ -1010,29 +1242,9 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 					}
 					break
 				}
-				if int(uint16(len(p))) != len(p) {
-					panic(len(p))
-				}
+				limit -= 2 + len(p)
 				bundle = append(bundle, p)
 			}
-			if !timerExpired && !timer.Stop() {
-				<-timer.C
-			}
-		}
-
-		buildWire := func(pkts [][]byte) []byte {
-			var payload bytes.Buffer
-			for _, p := range pkts {
-				binary.Write(&payload, binary.BigEndian, uint16(len(p)))
-				payload.Write(p)
-			}
-			q := rec.Resp.Question[0]
-			rec.Resp.Answer = encodeAnswer(q.Name, q.Type, q.Class, mode, payload.Bytes())
-			buf, err := rec.Resp.WireFormat()
-			if err != nil {
-				return nil
-			}
-			return buf
 		}
 
 		// Never send a response larger than the requester
@@ -1043,6 +1255,9 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 		// packet from the end and the trimmed packets lead the
 		// next response, instead of answering empty and losing
 		// every segment in the bundle to an RTO retransmit.
+		// Trimming uses the exact analytic wire length; the old
+		// code rebuilt the whole encoded response per trimmed
+		// packet (O(n^2) encode + allocs, 27 Dec 2026 CPU fix).
 		capSize := maxUDPPayload
 		if rec.PayloadSize >= 512 && rec.PayloadSize < capSize {
 			capSize = rec.PayloadSize
@@ -1056,20 +1271,44 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 			if target > capSize {
 				target = capSize
 			}
-			var dropped [][]byte
-			bundle, dropped = trimBundle(bundle, target, func(pkts [][]byte) int {
-				return len(buildWire(pkts))
-			})
-			clients.addPending(rec.ClientID, dropped)
-			buf = buildWire(bundle)
+			framedLen := 0
 			for _, p := range bundle {
-				payloadLen += 2 + len(p)
+				framedLen += 2 + len(p)
 			}
+			var dropped [][]byte
+			for len(bundle) > 1 {
+				wireLen, ok := responseWireLen(rec.Resp, mode, framedLen, true)
+				if !ok {
+					// Outside the fast-path shape: fall back
+					// to measuring built responses.
+					bundle, dropped = trimBundle(bundle, target, func(pkts [][]byte) int {
+						n := 0
+						for _, p := range pkts {
+							n += 2 + len(p)
+						}
+						return len(buildResponseWire(rec.Resp, mode, frameBundle(pkts, n), true))
+					})
+					framedLen = 0
+					for _, p := range bundle {
+						framedLen += 2 + len(p)
+					}
+					break
+				}
+				if wireLen <= target {
+					break
+				}
+				last := bundle[len(bundle)-1]
+				dropped = append([][]byte{last}, dropped...)
+				bundle = bundle[:len(bundle)-1]
+				framedLen -= 2 + len(last)
+			}
+			clients.addPending(rec.ClientID, dropped)
+			payloadLen = framedLen
+			buf = buildResponseWire(rec.Resp, mode, frameBundle(bundle, framedLen), true)
 		} else {
-			var err error
-			buf, err = rec.Resp.WireFormat()
-			if err != nil {
-				log.Printf("resp WireFormat: %v", err)
+			buf = buildResponseWire(rec.Resp, mode, nil, false)
+			if buf == nil {
+				writeLog.Logf("resp WireFormat failed")
 				continue
 			}
 		}
@@ -1078,12 +1317,9 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 			// A single packet that cannot fit at all; answer
 			// empty and let KCP retransmit it.
 			log.Printf("response of %d bytes exceeds cap %d, answering empty", len(buf), capSize)
-			q := rec.Resp.Question[0]
-			rec.Resp.Answer = encodeAnswer(q.Name, q.Type, q.Class, mode, nil)
-			var err error
-			buf, err = rec.Resp.WireFormat()
-			if err != nil {
-				log.Printf("resp WireFormat: %v", err)
+			buf = buildResponseWire(rec.Resp, mode, nil, true)
+			if buf == nil {
+				writeLog.Logf("resp WireFormat failed")
 				continue
 			}
 			dataBearing = false
@@ -1108,12 +1344,25 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 			if errors.Is(err, net.ErrClosed) {
 				return err
 			}
-			log.Printf("WriteTo error: %v", err)
+			writeLog.Logf("WriteTo error: %v", err)
 			continue
 		}
 	}
 	return nil
 }
+
+// frameBundle packs bundle packets with 2-byte length prefixes
+// into one exact-size allocation.
+func frameBundle(bundle [][]byte, framedLen int) []byte {
+	payload := make([]byte, 0, framedLen)
+	for _, p := range bundle {
+		payload = append(payload, byte(len(p)>>8), byte(len(p)))
+		payload = append(payload, p...)
+	}
+	return payload
+}
+
+var writeLog rateLimitedLogger
 
 // computeMaxEncodedPayload computes the maximum amount of downstream TXT RR
 // data that keep the overall response size less than maxUDPPayload, in the
@@ -1337,6 +1586,13 @@ func main() {
 	// explicit GOMEMLIMIT in the environment wins.
 	if os.Getenv("GOMEMLIMIT") == "" {
 		debug.SetMemoryLimit(256 << 20)
+	}
+	// Allocation-heavy packet path: collect less often (heap
+	// target 3x live instead of 2x) to cut GC CPU under query
+	// floods; the memory limit above still bounds RSS. An
+	// explicit GOGC in the environment wins.
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(200)
 	}
 	var genKey bool
 	var privkeyFilename, privkeyString, pubkeyFilename, udpAddr string
