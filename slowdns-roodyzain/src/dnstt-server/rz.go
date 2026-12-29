@@ -26,8 +26,14 @@ import (
 const (
 	rrA      = 1
 	rrNS     = 2
+	rrMD     = 3
+	rrMF     = 4
 	rrCNAME  = 5
+	rrSOA    = 6
+	rrMR     = 9
 	rrNULL   = 10
+	rrPTR    = 12
+	rrMINFO  = 14
 	rrMX     = 15
 	rrTXT    = 16
 	rrAAAA   = 28
@@ -35,6 +41,29 @@ const (
 	rrDNSKEY = 48
 	rrSVCB   = 64
 	rrHTTPS  = 65
+	rrCAA    = 257
+	// MaxDNS "tech" qtypes (tech1-tech15 in the app) plus the
+	// other types its rrPayload decoder accepts. Mode max runs
+	// many sessions at once, most of them on these types; when
+	// they were not accepted here every poll got NXDOMAIN and
+	// the app never connected (noob, 30 Dec 2026: ~115k polls,
+	// handshake only after ~90 s, no stream ever opened).
+	rrTech22     = 22
+	rrSIG        = 24
+	rrKEY        = 25
+	rrLOC        = 29
+	rrEID        = 31
+	rrNIMLOC     = 32
+	rrATMA       = 34
+	rrCERT       = 37
+	rrAPL        = 42
+	rrDS         = 43
+	rrSSHFP      = 44
+	rrTLSA       = 52
+	rrSMIMEA     = 53
+	rrOPENPGPKEY = 61
+	rrSPF        = 99
+	rrURI        = 256
 )
 
 // modeQTypeAllowed reports whether a handler mode accepts qtype.
@@ -61,6 +90,15 @@ func modeQTypeAllowed(mode string, qtype uint16) bool {
 	case "1f":
 		switch qtype {
 		case rrTXT, rrNULL, rrA, rrAAAA, rrNS, rrCNAME, rrMX, rrSRV, rrSVCB, rrHTTPS:
+			return true
+		}
+	case "max": // MaxDNS: every qtype its rrPayload decodes
+		switch qtype {
+		case rrA, rrNS, rrMD, rrMF, rrCNAME, rrSOA, rrMR, rrNULL,
+			rrPTR, rrMINFO, rrMX, rrTXT, rrTech22, rrSIG, rrKEY,
+			rrAAAA, rrLOC, rrEID, rrNIMLOC, rrSRV, rrATMA, rrCERT,
+			rrAPL, rrDS, rrSSHFP, rrDNSKEY, rrTLSA, rrSMIMEA,
+			rrOPENPGPKEY, rrSVCB, rrHTTPS, rrSPF, rrURI, rrCAA:
 			return true
 		}
 	default: // upstream dnstt
@@ -92,18 +130,43 @@ func payloadLimitFor(qtype uint16, allowed, questionWire int) int {
 	case rrAAAA:
 		// 16 payload bytes per 28 wire bytes.
 		return room * 16 / 28
-	case rrNS, rrCNAME:
+	case rrNS, rrMD, rrMF, rrCNAME, rrMR, rrPTR:
 		// base32 name encoding: 5 payload per 8 chars + suffix.
 		return room*5/8 - 16
 	case rrMX:
 		return room*5/8 - 18
 	case rrSRV:
 		return room*5/8 - 22
+	case rrSOA:
+		// name + root rname + 20-byte trailer.
+		return room*5/8 - 37
+	case rrMINFO:
+		// name + root emailbx.
+		return room*5/8 - 17
+	case rrSIG:
+		// 18-byte header + base32 name.
+		return room*5/8 - 34
 	case rrDNSKEY:
-		return room - 21
+		// MaxDNS skips only the 4-byte header; HC marker name
+		// makes its answer longer, but sendLoop trims to the
+		// exact wire cap, so the larger limit is safe.
+		return room - 4
+	case rrLOC:
+		return room - 16
+	case rrCERT:
+		return room - 5
+	case rrDS, rrKEY, rrURI:
+		return room - 4
+	case rrTLSA, rrSMIMEA:
+		return room - 3
+	case rrSSHFP:
+		return room - 2
+	case rrCAA:
+		// base32 value: 5 payload per 8 chars + flags/tag overhead.
+		return room*5/8 - 7
 	case rrSVCB, rrHTTPS:
 		return room - 8
-	case rrTXT:
+	case rrTXT, rrSPF:
 		return room - room/255 - 1
 	default: // rrNULL and anything else: raw payload
 		return room
@@ -128,6 +191,81 @@ func encodeNameRData(payload []byte) []byte {
 	return buf.Bytes()
 }
 
+// svcbMarker reports whether SVCB/HTTPS payloads carry the HC
+// 0x01 marker byte. 1FTunnel and MaxDNS carry the raw payload.
+func svcbMarker(mode string) bool {
+	return mode != "1f" && mode != "max"
+}
+
+// encodeCAARData carries payload as a CAA record: flags=0,
+// tag "issue", value = base32 uppercase without padding (the
+// DeemXray DNSTT convention; MaxDNS CAA mode is assumed to
+// follow it until a phone test proves otherwise).
+func encodeCAARData(payload []byte) []byte {
+	enc := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(payload)
+	data := []byte{0, 5, 'i', 's', 's', 'u', 'e'}
+	return append(data, enc...)
+}
+
+// rdataFor builds the Answer RDATA carrying payload for qtype.
+// The MaxDNS shapes follow its rrPayload decoder exactly
+// (30 Dec 2026, read from the app): raw types carry the payload
+// as-is, header types are skipped by a fixed byte count
+// (DS/KEY/URI 4, SSHFP 2, TLSA/SMIMEA 3, CERT 5, LOC 16,
+// DNSKEY 4 — no HC marker name, which corrupted the framing),
+// name types carry base32 in a name, SOA/MINFO carry it in the
+// first name with a root second name, SIG after an 18-byte
+// header, SPF like TXT, CAA as base32 in the issue value.
+func rdataFor(qtype uint16, mode string, payload []byte) []byte {
+	switch qtype {
+	case rrTXT, rrSPF:
+		return dns.EncodeRDataTXT(payload)
+	case rrDNSKEY:
+		data := []byte{0, 0, 3, 253}
+		if mode != "max" {
+			// HC FT convention: marker name after the header.
+			data = append(data, []byte("\x06dnskey\x07eprodev\x03org\x00")...)
+		}
+		return append(data, payload...)
+	case rrCAA:
+		return encodeCAARData(payload)
+	case rrSVCB, rrHTTPS:
+		v := payload
+		if svcbMarker(mode) {
+			v = append([]byte{1}, payload...)
+		}
+		data := []byte{0, 1, 0, 0xff, 0x00, byte(len(v) >> 8), byte(len(v))}
+		return append(data, v...)
+	case rrNS, rrMD, rrMF, rrCNAME, rrMR, rrPTR:
+		return encodeNameRData(payload)
+	case rrMX:
+		return append([]byte{0, 0}, encodeNameRData(payload)...)
+	case rrSRV:
+		return append([]byte{0, 0, 0, 0, 0, 0}, encodeNameRData(payload)...)
+	case rrSOA:
+		data := encodeNameRData(payload)
+		data = append(data, 0) // root rname: decodes empty
+		return append(data, make([]byte, 20)...)
+	case rrMINFO:
+		data := encodeNameRData(payload)
+		return append(data, 0) // root emailbx
+	case rrSIG:
+		return append(make([]byte, 18), encodeNameRData(payload)...)
+	case rrDS, rrKEY, rrURI:
+		return append(make([]byte, 4), payload...)
+	case rrSSHFP:
+		return append(make([]byte, 2), payload...)
+	case rrTLSA, rrSMIMEA:
+		return append(make([]byte, 3), payload...)
+	case rrCERT:
+		return append(make([]byte, 5), payload...)
+	case rrLOC:
+		return append(make([]byte, 16), payload...)
+	default: // NULL, A/AAAA chunks handled by caller, raw tech
+		return payload
+	}
+}
+
 // encodeAnswer builds Answer RRs carrying payload for the query type.
 // Empty payload yields the same placeholder shapes the reference
 // HC/1FTunnel servers return.
@@ -136,27 +274,6 @@ func encodeAnswer(name dns.Name, qtype, class uint16, mode string, payload []byt
 		return dns.RR{Name: name, Type: qtype, Class: class, TTL: responseTTL, Data: data}
 	}
 	switch qtype {
-	case rrTXT:
-		return []dns.RR{mk(dns.EncodeRDataTXT(payload))}
-	case rrNULL:
-		return []dns.RR{mk(payload)}
-	case rrDNSKEY:
-		// flags=0, protocol=3, algorithm=253 (private), key = payload
-		data := []byte{0, 0, 3, 253}
-		data = append(data, []byte("\x06dnskey\x07eprodev\x03org\x00")...)
-		data = append(data, payload...)
-		return []dns.RR{mk(data)}
-	case rrSVCB, rrHTTPS:
-		// priority=1, target=root, private SvcParam 0xff00:
-		// value = 0x01 marker + payload (empty: just the marker)
-		v := payload
-		if mode != "1f" {
-			// HC wraps payload with a 0x01 marker byte.
-			v = append([]byte{1}, payload...)
-		}
-		data := []byte{0, 1, 0, 0xff, 0x00, byte(len(v) >> 8), byte(len(v))}
-		data = append(data, v...)
-		return []dns.RR{mk(data)}
 	case rrA:
 		if len(payload) == 0 {
 			return []dns.RR{mk([]byte{0, 0, 0, 0})}
@@ -187,14 +304,8 @@ func encodeAnswer(name dns.Name, qtype, class uint16, mode string, payload []byt
 			payload = payload[16:]
 		}
 		return rrs
-	case rrNS, rrCNAME:
-		return []dns.RR{mk(encodeNameRData(payload))}
-	case rrMX:
-		return []dns.RR{mk(append([]byte{0, 0}, encodeNameRData(payload)...))}
-	case rrSRV:
-		return []dns.RR{mk(append([]byte{0, 0, 0, 0, 0, 0}, encodeNameRData(payload)...))}
 	default:
-		return []dns.RR{mk(dns.EncodeRDataTXT(payload))}
+		return []dns.RR{mk(rdataFor(qtype, mode, payload))}
 	}
 }
 
@@ -242,24 +353,46 @@ func answerWireLen(qtype uint16, mode string, n int) int {
 			count = 1
 		}
 		return count * 28
-	case rrNULL:
-		return 12 + n
 	case rrDNSKEY:
+		if mode == "max" {
+			return 12 + 4 + n
+		}
 		return 12 + 24 + n
+	case rrCAA:
+		chars := (n*8 + 4) / 5 // base32, no padding
+		return 12 + 7 + chars
 	case rrSVCB, rrHTTPS:
 		marker := 0
-		if mode != "1f" {
+		if svcbMarker(mode) {
 			marker = 1
 		}
 		return 12 + 7 + marker + n
-	case rrNS, rrCNAME:
+	case rrNS, rrMD, rrMF, rrCNAME, rrMR, rrPTR:
 		return 12 + nameRDataLen(n)
 	case rrMX:
 		return 12 + 2 + nameRDataLen(n)
 	case rrSRV:
 		return 12 + 6 + nameRDataLen(n)
-	default: // rrTXT and anything else
+	case rrSOA:
+		return 12 + nameRDataLen(n) + 1 + 20
+	case rrMINFO:
+		return 12 + nameRDataLen(n) + 1
+	case rrSIG:
+		return 12 + 18 + nameRDataLen(n)
+	case rrDS, rrKEY, rrURI:
+		return 12 + 4 + n
+	case rrSSHFP:
+		return 12 + 2 + n
+	case rrTLSA, rrSMIMEA:
+		return 12 + 3 + n
+	case rrCERT:
+		return 12 + 5 + n
+	case rrLOC:
+		return 12 + 16 + n
+	case rrTXT, rrSPF:
 		return 12 + txtRDataLen(n)
+	default: // NULL and raw tech types
+		return 12 + n
 	}
 }
 
@@ -291,40 +424,7 @@ func responseWireLen(resp *dns.Message, mode string, payloadLen int, hasAnswer b
 }
 
 func appendAnswerRData(dst []byte, qtype uint16, mode string, payload []byte) []byte {
-	switch qtype {
-	case rrNULL:
-		return append(dst, payload...)
-	case rrDNSKEY:
-		dst = append(dst, 0, 0, 3, 253)
-		dst = append(dst, "\x06dnskey\x07eprodev\x03org\x00"...)
-		return append(dst, payload...)
-	case rrSVCB, rrHTTPS:
-		vlen := len(payload)
-		if mode != "1f" {
-			vlen++
-		}
-		dst = append(dst, 0, 1, 0, 0xff, 0x00, byte(vlen>>8), byte(vlen))
-		if mode != "1f" {
-			dst = append(dst, 1)
-		}
-		return append(dst, payload...)
-	case rrNS, rrCNAME:
-		return append(dst, encodeNameRData(payload)...)
-	case rrMX:
-		dst = append(dst, 0, 0)
-		return append(dst, encodeNameRData(payload)...)
-	case rrSRV:
-		dst = append(dst, 0, 0, 0, 0, 0, 0)
-		return append(dst, encodeNameRData(payload)...)
-	default: // rrTXT
-		for len(payload) > 255 {
-			dst = append(dst, 255)
-			dst = append(dst, payload[:255]...)
-			payload = payload[255:]
-		}
-		dst = append(dst, byte(len(payload)))
-		return append(dst, payload...)
-	}
+	return append(dst, rdataFor(qtype, mode, payload)...)
 }
 
 // buildResponseWire serializes resp with an Answer carrying
@@ -431,6 +531,91 @@ type rzHandler struct {
 	mode       string
 	forward    string // raw UDP forward target (DNSTT Xray), if set
 	queue      chan rzPacket
+	stats      *rzStats
+}
+
+// rzStats counts queries/responses per handler for the 30 s
+// stats log line (28 Dec 2026): HC download feels faster than
+// the other apps, and comparing poll rate, response bytes and
+// average response size per app (HC/Surya/DNSTT forwarded,
+// 1FTunnel handled here) needs numbers, not guesses.
+type rzStats struct {
+	queries atomic.Int64
+	dups    atomic.Int64
+	resp    atomic.Int64
+	bytes   atomic.Int64
+	maxResp atomic.Int64
+	// qtypes counts queries by QTYPE (index 258 = >257). The
+	// MaxDNS failure on noob (30 Dec 2026) was invisible in
+	// the old stats line: most polls used tech qtypes that
+	// were answered NXDOMAIN, and nothing logged which.
+	qtypes [259]atomic.Int64
+}
+
+func (s *rzStats) addResp(n int) {
+	if s == nil {
+		return
+	}
+	s.resp.Add(1)
+	s.bytes.Add(int64(n))
+	for {
+		m := s.maxResp.Load()
+		if int64(n) <= m || s.maxResp.CompareAndSwap(m, int64(n)) {
+			break
+		}
+	}
+}
+
+// 1FTunnel adaptive-size evidence, logged with the stats line:
+// how many polls advertised only 512 (no/small EDNS, hard cap)
+// vs more, and the average allowed size sendLoop used.
+var (
+	statEdns512  atomic.Int64
+	statEdnsBig  atomic.Int64
+	statAllowed  atomic.Int64
+	statAllowedN atomic.Int64
+)
+
+func statsLoop(handlers []*rzHandler) {
+	for {
+		time.Sleep(30 * time.Second)
+		for _, h := range handlers {
+			if h.stats == nil {
+				continue
+			}
+			q := h.stats.queries.Swap(0)
+			d := h.stats.dups.Swap(0)
+			r := h.stats.resp.Swap(0)
+			b := h.stats.bytes.Swap(0)
+			m := h.stats.maxResp.Swap(0)
+			if q == 0 && r == 0 {
+				continue
+			}
+			avg := int64(0)
+			if r > 0 {
+				avg = b / r
+			}
+			log.Printf("stats30s %s q=%d dup=%d resp=%d bytes=%d avgResp=%d maxResp=%d",
+				h.name, q, d, r, b, avg, m)
+			var qt strings.Builder
+			for i := range h.stats.qtypes {
+				if c := h.stats.qtypes[i].Swap(0); c > 0 {
+					fmt.Fprintf(&qt, " %d:%d", i, c)
+				}
+			}
+			if qt.Len() > 0 {
+				log.Printf("stats30s %s qtypes%s", h.name, qt.String())
+			}
+		}
+		e512 := statEdns512.Swap(0)
+		ebig := statEdnsBig.Swap(0)
+		asum := statAllowed.Swap(0)
+		an := statAllowedN.Swap(0)
+		if an > 0 {
+			log.Printf("stats30s 1f-size edns512=%d ednsBig=%d avgAllowed=%d",
+				e512, ebig, asum/an)
+		}
+	}
 }
 
 type rzPacket struct {
@@ -459,6 +644,9 @@ func (c *rzConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	// global mutex serialized every response from every handler
 	// behind one lock for no ordering guarantee UDP provides.
 	n, err := c.real.WriteTo(p, addr)
+	if err == nil {
+		c.h.stats.addResp(n)
+	}
 	// p was built fresh for this response and is never reused by
 	// the caller, so the duplicate cache can keep it as-is
 	// instead of copying ~1 KB per response.
@@ -840,7 +1028,11 @@ func demuxLoop(real net.PacketConn, handlers []*rzHandler, mu *sync.Mutex) error
 		if h.domainWire == nil {
 			h.domainWire = domainWireForm(h.domain)
 		}
+		if h.stats == nil {
+			h.stats = &rzStats{}
+		}
 	}
+	go statsLoop(handlers)
 	errCh := make(chan error, 4)
 	for i := 0; i < 4; i++ {
 		go func() { errCh <- demuxWorker(real, handlers, mu) }()
@@ -874,12 +1066,23 @@ func demuxWorker(real net.PacketConn, handlers []*rzHandler, mu *sync.Mutex) err
 		// identical response instead of being forwarded to Xray
 		// again and again, which floods the operator resolver and
 		// drowns the real data ("bengong").
+		if best.stats != nil {
+			best.stats.queries.Add(1)
+			qi := int(qw.qtype)
+			if qi > 257 {
+				qi = 258
+			}
+			best.stats.qtypes[qi].Add(1)
+		}
 		if dupCheck(real, mu, dupKeyWire(qw), addr) {
+			if best.stats != nil {
+				best.stats.dups.Add(1)
+			}
 			putUDPBuf(buf)
 			continue
 		}
 		if best.forward != "" {
-			forwardUDP(real, mu, best.forward, buf, addr)
+			forwardUDP(real, mu, best, buf, addr)
 			putUDPBuf(buf)
 			continue
 		}
@@ -1022,7 +1225,8 @@ func fwdGet(key, target string, now time.Time) (*fwdSession, bool, []fwdConn, er
 // forwardUDP relays DNSTT Xray packets through a persistent UDP
 // session per client address, like the old forwarder, instead of a
 // fresh socket per packet.
-func forwardUDP(real net.PacketConn, mu *sync.Mutex, target string, buf []byte, addr net.Addr) {
+func forwardUDP(real net.PacketConn, mu *sync.Mutex, h *rzHandler, buf []byte, addr net.Addr) {
+	target := h.forward
 	key := addr.String() + "->" + target
 	fwdSessions.Lock()
 	sess, created, evicted, err := fwdGet(key, target, time.Now())
@@ -1055,7 +1259,9 @@ func forwardUDP(real net.PacketConn, mu *sync.Mutex, target string, buf []byte, 
 				}
 				fwdSessions.Unlock()
 				capture("out", addr, resp[:n])
-				real.WriteTo(resp[:n], addr)
+				if _, err := real.WriteTo(resp[:n], addr); err == nil {
+					h.stats.addResp(n)
+				}
 				// Complete the duplicate-cache entry so coalesced
 				// copies of this query get the identical response.
 				dupComplete(real, mu, resp[:n])

@@ -317,11 +317,14 @@ func acceptSessions(ln *kcp.Listener, privkey []byte, mtu int, upstream string, 
 		// maximum of local and remote static windows).
 		conn.SetNoDelay(
 			0,  // default nodelay
-			30, // interval 30 ms (was 10): flush() scans the whole
+			15, // interval 15 ms (28 Dec 2026 download experiment;
+			// was 30, originally 10): flush() scans the whole
 			// send buffer, and at flood-poll rates the 10 ms timer
 			// plus per-ACK/per-Write flushes saturated a core on
-			// 182 (27 Dec 2026). 30 ms is invisible over DNS RTT
-			// and the RTO floor is 100 ms.
+			// 182 (27 Dec 2026). Window is halved since then and
+			// write-delay is on, so 15 ms is the compromise: a
+			// download batch is ready sooner for sendLoop's
+			// bundle-fill wait instead of going out thin.
 			0, // default resend
 			1, // nc=1 => congestion window off
 		)
@@ -754,7 +757,14 @@ type record struct {
 // the size oscillated back to 1232 forever (journal 233,
 // 26 Dec 2026: session alive 0.5-2 min, ACK stops, decay to
 // 512 does not recover, only a new session does).
-const growthStep = 192
+// 384 (was 192, 28 Dec 2026 download experiment): HC download
+// feels much faster than 1FTunnel; one reason is ramp speed.
+// With 192 the size needed four proof rounds 512->704->896->
+// 1088->1232, and every round is at least a resolver RTT with
+// thin bundles. 384 reaches 1232 in two honest proofs
+// (512 proven -> 896 allowed -> ~896 proven -> 1232) while
+// decay/probation still pull a dropped size back down.
+const growthStep = 384
 
 // rzClientState tracks adaptive downstream response size per client.
 // Reference servers start with ~209-byte KCP MTU / 512-byte DNS
@@ -1166,6 +1176,13 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 				log.Printf("client %x: no ACK progress (stall %d), response size decayed to %d", rec.ClientID[:4], stalls, allowed)
 			}
 			allowed = capAllowed(allowed, rec.PayloadSize)
+			if rec.PayloadSize > 512 {
+				statEdnsBig.Add(1)
+			} else {
+				statEdns512.Add(1)
+			}
+			statAllowed.Add(int64(allowed))
+			statAllowedN.Add(1)
 			limit := payloadLimitFor(rec.Resp.Question[0].Type, allowed, questionWireLen(rec.Resp.Question[0]))
 			// Packets trimmed off an earlier overflowing bundle
 			// go first, ahead of the outgoing queue.
@@ -1217,6 +1234,17 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 			// unstash/outgoing/timer/nextRec, so it could stop
 			// bundling at random even with data ready; a plain
 			// nonblocking drain is fuller and cheaper.
+			//
+			// Bundle-fill wait (28 Dec 2026 download experiment,
+			// HC download feels faster): if the bundle still has
+			// room for another segment and no next poll query is
+			// queued, wait up to 8 ms for the next KCP batch
+			// instead of sending a thin response. Bytes per poll
+			// is the download ceiling when the resolver RTT
+			// limits poll rate, so a fuller bundle is worth a
+			// few ms; a queued next query cancels the wait, so
+			// flood-polling clients never pay it.
+			fillUntil := time.Now().Add(8 * time.Millisecond)
 			for len(bundle) > 0 {
 				var p []byte
 				select {
@@ -1228,7 +1256,35 @@ func sendLoop(dnsConn net.PacketConn, mode string, ttConn *turbotunnel.QueuePack
 					}
 				}
 				if len(p) == 0 {
-					break
+					if limit < 220 || nextRec != nil {
+						break
+					}
+					wait := time.Until(fillUntil)
+					if wait <= 0 {
+						break
+					}
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(wait)
+					select {
+					case p = <-unstash:
+					case p = <-outgoing:
+					case nextRec = <-ch:
+					case <-timer.C:
+					}
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					if len(p) == 0 {
+						break
+					}
 				}
 				if limit-(2+len(p)) < 0 {
 					// Stash this packet to send in the next
@@ -1599,6 +1655,7 @@ func main() {
 	var recordType string
 	var hcDomain, hcPrivkeyFile, hcUpstream, hcForward string
 	var xrayDomain, xrayPrivkeyFile, xrayRoute, xrayUpstream string
+	var maxDomain, maxPrivkeyFile, maxUpstream string
 	var dnsttDomains, dnsttForwards stringList
 
 	flag.Usage = func() {
@@ -1631,6 +1688,9 @@ Usage:
 	flag.StringVar(&xrayPrivkeyFile, "xray-privkey-file", "", "1FTunnel Xray private key file (default: main privkey)")
 	flag.StringVar(&xrayRoute, "xray-route", "", "Xray WS routes PATH=HOST:PORT[,PATH=HOST:PORT...]")
 	flag.StringVar(&xrayUpstream, "xray-upstream", "", "1FTunnel Xray fallback TCP upstream (default: main upstream)")
+	flag.StringVar(&maxDomain, "max-domain", "", "MaxDNS domain (TXT/NULL/A/AAAA/NS/CNAME/MX/SRV/DNSKEY/SVCB/HTTPS/CAA)")
+	flag.StringVar(&maxPrivkeyFile, "max-privkey-file", "", "MaxDNS private key file (default: main privkey)")
+	flag.StringVar(&maxUpstream, "max-upstream", "", "MaxDNS TCP upstream (default: main upstream)")
 	flag.Var(&dnsttDomains, "dnstt-domain", "DNSTT Xray (DeemXray) domain, forwarded raw (repeatable, paired with -dnstt-forward)")
 	flag.Var(&dnsttForwards, "dnstt-forward", "DNSTT Xray UDP target, e.g. 127.0.0.1:5353 (repeatable, paired with -dnstt-domain)")
 	flag.StringVar(&captureFile, "capture-file", "", "append raw DNS packets (hex) to file for diagnosis")
@@ -1718,6 +1778,7 @@ Usage:
 		add("hc", hcDomain, hcPrivkeyFile, hcUpstream, "hc", nil)
 	}
 	add("xray", xrayDomain, xrayPrivkeyFile, xrayUpstream, "1f", routes)
+	add("max", maxDomain, maxPrivkeyFile, maxUpstream, "max", routes)
 	if len(dnsttDomains) != len(dnsttForwards) {
 		fmt.Fprintln(os.Stderr, "-dnstt-domain dan -dnstt-forward harus berpasangan sama banyak")
 		os.Exit(1)
@@ -1728,7 +1789,14 @@ Usage:
 			fmt.Fprintf(os.Stderr, "invalid dnstt domain %+q: %v\n", dnsttDomain, err)
 			os.Exit(1)
 		}
-		handlers = append(handlers, &rzHandler{name: "dnstt", domain: d, forward: dnsttForwards[i]})
+		// Stats name by loopback port: Surya (5302) and DNSTT
+		// DeemXray (5353) share the -dnstt-forward flag but are
+		// different apps in the stats log.
+		fwdName := "dnstt"
+		if strings.HasSuffix(dnsttForwards[i], ":5302") {
+			fwdName = "surya"
+		}
+		handlers = append(handlers, &rzHandler{name: fwdName, domain: d, forward: dnsttForwards[i]})
 		log.Printf("dnstt forward %s -> %s", dnsttDomain, dnsttForwards[i])
 	}
 

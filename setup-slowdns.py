@@ -58,6 +58,7 @@ def names(host):
         "dnstt_vmess_ns": "dnstt-vmess." + host,
         "dnstt_trojan_ns": "dnstt-trojan." + host,
         "surya_ns": "surya." + host,
+        "max_ns": "ns-max." + host,
     }
 
 def systemctl(*args):
@@ -199,6 +200,9 @@ def custom_output_config(n, dns_ip, old):
                    or _read_text("/etc/slowdns-xq-test/key.pub")
                    or old.get("ft_key", "")),
         "dnstt_ns": dnstt_pair[0],
+        "max_ns": _flag(front, "-max-domain") or old.get("max_ns", ""),
+        "max_key": (_pubkey_for_privkey(_flag(front, "-max-privkey-file"))
+                    or old.get("max_key", "")),
     }
 
 # ---------- 1. inbound Xray ----------
@@ -566,6 +570,7 @@ def setup_slowdns_service(n, dns_ip):
         return
     keydir = os.path.join(NOOBZ_DIR, "slowdns-keys")
     ft_key = ensure_key(os.path.join(keydir, "x1ft.key"))
+    max_key = ensure_key(os.path.join(keydir, "max.key"))
     # HC/Surya loopback tertutup tidak dibundel: hanya bila unit
     # loopback + binary executable sudah dipasang manual, forward
     # dan output/NS-nya ikut dipasang. Fresh = belum ada HC/Surya.
@@ -596,7 +601,9 @@ def setup_slowdns_service(n, dns_ip):
            "surya_ns": n["surya_ns"] if surya_ok else "",
            "surya_key": surya_key,
            "ft_ns": n["ft_ns"], "ft_key": ft_key or old.get("ft_key", ""),
-           "dnstt_ns": n["dnstt_ns"]}
+           "dnstt_ns": n["dnstt_ns"],
+           "max_ns": n["max_ns"] if max_key else "",
+           "max_key": max_key or old.get("max_key", "")}
     if write_if_changed(cfg_path, json.dumps(cfg, indent=2) + "\n"):
         if old and old.get("host") and old.get("host") != n["host"]:
             log("slowdns-output.json diperbarui, domain",
@@ -615,6 +622,9 @@ def setup_slowdns_service(n, dns_ip):
                if hc_ok else "")
     surya_args = ("-dnstt-domain %s -dnstt-forward 127.0.0.1:5302 "
                   % n["surya_ns"] if surya_ok else "")
+    max_args = ("-max-domain %s -max-privkey-file %s/max.key "
+                "-max-upstream 127.0.0.1:443 " % (n["max_ns"], keydir)
+                if max_key else "")
     unit = """[Unit]
 Description=SlowDNS ROODYZAIN (1FTunnel + DNSTT DeemXray%s, UDP 53)
 After=network-online.target xray.service sslh.service
@@ -622,7 +632,7 @@ Wants=network-online.target
 
 [Service]
 TimeoutStopSec=15
-ExecStart=%s -udp :53 -mtu 1232 -privkey-file %s/x1ft.key %s-xray-domain %s -xray-privkey-file %s/x1ft.key -xray-route /vless=127.0.0.1:10090,/vmess=127.0.0.1:10091,/trojan=127.0.0.1:10092 -dnstt-domain %s -dnstt-forward 127.0.0.1:5353 -dnstt-domain %s -dnstt-forward 127.0.0.1:5354 -dnstt-domain %s -dnstt-forward 127.0.0.1:5355 %s%s 127.0.0.1:2222
+ExecStart=%s -udp :53 -mtu 1232 -privkey-file %s/x1ft.key %s-xray-domain %s -xray-privkey-file %s/x1ft.key -xray-route /vless=127.0.0.1:10090,/vmess=127.0.0.1:10091,/trojan=127.0.0.1:10092,/ss-ws=127.0.0.1:10004 -dnstt-domain %s -dnstt-forward 127.0.0.1:5353 -dnstt-domain %s -dnstt-forward 127.0.0.1:5354 -dnstt-domain %s -dnstt-forward 127.0.0.1:5355 %s%s%s 127.0.0.1:2222
 Restart=on-failure
 RestartSec=5s
 LimitNOFILE=1048576
@@ -632,7 +642,7 @@ WantedBy=multi-user.target
 """ % ((" + HC/Surya loopback" if (hc_ok or surya_ok) else ""),
        SLOWDNS_BIN, keydir, hc_args, n["ft_ns"], keydir,
        n["dnstt_ns"], n["dnstt_vmess_ns"], n["dnstt_trojan_ns"],
-       surya_args, n["ns1ft"])
+       surya_args, max_args, n["ns1ft"])
     unit_path = os.path.join(SYSTEMD_DIR, "slowdns-roodyzain.service")
     unit_changed = write_if_changed(unit_path, unit)
     if unit_changed:
@@ -738,7 +748,8 @@ def main():
     else:
         ns_list = [cfg.get("hc_ns", ""), cfg.get("surya_ns", ""),
                    n["ft_ns"], n["ns1ft"], n["dnstt_ns"],
-                   n["dnstt_vmess_ns"], n["dnstt_trojan_ns"]]
+                   n["dnstt_vmess_ns"], n["dnstt_trojan_ns"],
+                   cfg.get("max_ns", "")]
         if not cfg.get("ft_key"):
             ns_list = [cfg.get("hc_ns", ""), cfg.get("surya_ns", "")]
     for ns in dict.fromkeys(ns for ns in ns_list if ns):

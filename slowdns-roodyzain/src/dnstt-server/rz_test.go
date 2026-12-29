@@ -37,6 +37,8 @@ func TestEncodeAnswer(t *testing.T) {
 }
 
 func TestModeQTypes(t *testing.T) {
+	name, _ := dns.ParseName("x.max.example")
+	payload := []byte{0, 24, 1, 2, 3}
 	for _, qt := range []uint16{rrTXT, rrNULL, rrDNSKEY, rrSVCB, rrHTTPS} {
 		if !modeQTypeAllowed("hc", qt) {
 			t.Errorf("hc missing qtype %d", qt)
@@ -44,6 +46,51 @@ func TestModeQTypes(t *testing.T) {
 	}
 	if modeQTypeAllowed("1f", rrDNSKEY) {
 		t.Error("1f should not accept DNSKEY (reference server does not answer it)")
+	}
+	maxQTypes := []uint16{rrA, rrNS, rrMD, rrMF, rrCNAME, rrSOA, rrMR,
+		rrNULL, rrPTR, rrMINFO, rrMX, rrTXT, rrTech22, rrSIG, rrKEY,
+		rrAAAA, rrLOC, rrEID, rrNIMLOC, rrSRV, rrATMA, rrCERT, rrAPL,
+		rrDS, rrSSHFP, rrDNSKEY, rrTLSA, rrSMIMEA, rrOPENPGPKEY,
+		rrSVCB, rrHTTPS, rrSPF, rrURI, rrCAA}
+	for _, qt := range maxQTypes {
+		if !modeQTypeAllowed("max", qt) {
+			t.Errorf("max missing qtype %d", qt)
+		}
+		// Fast-path wire length must match the real RDATA for
+		// every MaxDNS qtype, or trimming corrupts responses.
+		for _, n := range []int{0, 1, 5, 100, 300} {
+			pl := make([]byte, n)
+			for i := range pl {
+				pl[i] = byte(i)
+			}
+			rrs := encodeAnswer(name, qt, 1, "max", pl)
+			total := 0
+			for _, rr := range rrs {
+				total += 12 + len(rr.Data)
+			}
+			if got := answerWireLen(qt, "max", n); got != total {
+				t.Errorf("qtype %d n=%d wireLen %d != %d", qt, n, got, total)
+			}
+		}
+	}
+	// MaxDNS DNSKEY: 4-byte header only, no HC marker name
+	// (its decoder skips exactly 4 bytes).
+	rrsDNSKEY := encodeAnswer(name, rrDNSKEY, 1, "max", payload)
+	if want := append([]byte{0, 0, 3, 253}, payload...); !bytes.Equal(rrsDNSKEY[0].Data, want) {
+		t.Errorf("max DNSKEY: got %x want %x", rrsDNSKEY[0].Data, want)
+	}
+	// MaxDNS SVCB/HTTPS carry raw payload, no HC marker byte.
+	rrs := encodeAnswer(name, rrHTTPS, 1, "max", payload)
+	if want := append([]byte{0, 1, 0, 0xff, 0, 0, 5}, payload...); !bytes.Equal(rrs[0].Data, want) {
+		t.Errorf("max HTTPS: got %x want %x", rrs[0].Data, want)
+	}
+	// CAA: flags=0, tag "issue", base32 uppercase value.
+	rrs = encodeAnswer(name, rrCAA, 1, "max", []byte{0xff})
+	if want := []byte{0, 5, 'i', 's', 's', 'u', 'e', '7', '4'}; !bytes.Equal(rrs[0].Data, want) {
+		t.Errorf("max CAA: got %q want %q", rrs[0].Data, want)
+	}
+	if got, want := answerWireLen(rrCAA, "max", 1), 12+len(rrs[0].Data); got != want {
+		t.Errorf("CAA wire len: got %d want %d", got, want)
 	}
 }
 
