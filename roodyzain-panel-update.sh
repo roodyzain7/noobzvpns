@@ -364,7 +364,7 @@ sync_slowdns_binary() {
 apply_network_tuning || FAIL=1
 sync_slowdns_binary || FAIL=1
 
-# --- core Xray (xray.bin, cocok DeemXray versi update) dari master ---
+# --- core Xray custom 26.12.22 (transport dnstt DeemXray) dari master ---
 # Dikemas gzip+base64 terpotong 8 bagian di xray-core/; hanya diganti
 # bila SHA-256 di repo beda dari binary terpasang (idempoten, SHA sama =
 # tidak download, tidak restart). Rakitan diverifikasi SHA + dites ke
