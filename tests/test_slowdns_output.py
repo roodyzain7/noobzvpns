@@ -222,6 +222,130 @@ class SlowdnsTanpaLoopbackTest(unittest.TestCase):
         self.assertEqual(cfg["hc_ns"], "")
 
 
+class MaxDnsOutputTest(unittest.TestCase):
+    """MaxDNS Shadowsocks: link persis hanya bila rantai lengkap
+    (flag -max-domain + max.pub 64 hex + upstream 443) dan method
+    akun aes-128-gcm. Akun SS manual di inbound ss-ws Xray (seperti
+    maxdns di 109) ikut tampil walau panel tidak punya akun SS."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.systemd = self.base / "systemd"
+        self.systemd.mkdir()
+        self.front = self.base / "front-bin"
+        self.front.write_text("#!/bin/sh\n")
+        self.front.chmod(0o755)
+        (self.base / "max.pub").write_text("d" * 64 + "\n")
+        self.xray_cfg = self.base / "xray.json"
+        self.xray_cfg.write_text(json.dumps({"inbounds": [{
+            "tag": "ss-ws", "listen": "127.0.0.1", "port": 10007,
+            "protocol": "shadowsocks",
+            "settings": {"clients": [
+                {"email": "maxdns@sg.example.id",
+                 "password": "fixture-pass", "method": "aes-128-gcm"},
+                {"email": "beda@sg.example.id",
+                 "password": "fixture-pass2",
+                 "method": "chacha20-ietf-poly1305"}],
+                "network": "tcp,udp"},
+            "streamSettings": {"network": "ws",
+                               "wsSettings": {"path": "/ss-ws"}}}]}))
+        cfg = self.base / "slowdns-output.json"
+        cfg.write_text(json.dumps({
+            "host": "sg.example.id", "dns": "203.0.113.109",
+            # Config lama mengklaim MaxDNS; tanpa flag unit harus kalah.
+            "max_ns": "ns-max.sg.example.id", "max_key": "e" * 64}))
+        self.saved = dict(os.environ)
+        os.environ.update({
+            "RZ_SYSTEMD_DIR": str(self.systemd),
+            "SLOWDNS_OUTPUT_CONFIG": str(cfg),
+            "RZ_XRAY_CONFIG": str(self.xray_cfg),
+        })
+        os.environ.pop("RZ_SLOWDNS_MAX_PUBKEY_FILE", None)
+        self.write_front()
+        self.output = load_module("slowdns_output_maxdns",
+                                  "slowdns-output.py")
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.saved)
+        self.tmp.cleanup()
+
+    def write_front(self, max_args=None):
+        if max_args is None:
+            max_args = ("-max-domain ns-max.sg.example.id "
+                        "-max-privkey-file %s/max.key "
+                        "-max-upstream 127.0.0.1:443 " % self.base)
+        (self.systemd / "slowdns-xq-test.service").write_text(
+            "[Service]\nExecStart=%s -udp :53 "
+            "-privkey-file %s/key %s"
+            "ns1ft-sg.example.id 127.0.0.1:2222\n"
+            % (self.front, self.base, max_args))
+
+    def test_link_maxdns_persis_akun_ss_manual(self):
+        users = self.output.merged_users([])
+        names = [u["username"] for u in users]
+        self.assertIn("maxdns", names)
+        self.assertIn("beda", names)
+        # Daftar user tidak membocorkan password SS.
+        self.assertNotIn("fixture-pass", json.dumps(
+            [self.output.public_user(u) for u in users]))
+        usr = next(u for u in users if u["username"] == "maxdns")
+        sections = dict(self.output.slowdns(usr))
+        self.assertEqual(
+            sections["MaxDNS Shadowsocks"],
+            "maxdns://" + "d" * 64 + "@sg.example.id:53"
+            "?domain=ns-max.sg.example.id&mode=max&resolver=auto"
+            "&proto=shadowsocks&password=fixture-pass"
+            "&method=aes-128-gcm&addr=sg.example.id&port=443"
+            "&sni=sg.example.id&path=%2Fss-ws&net=ws&tls=1#maxss")
+        links = dict(self.output.links(usr))
+        self.assertIn("Method : aes-128-gcm", links["Shadowsocks WS TLS"])
+        self.assertIn("Path   : /ss-ws", links["Shadowsocks WS TLS"])
+
+    def test_method_beda_tanpa_maxdns(self):
+        usr = next(u for u in self.output.merged_users([])
+                   if u["username"] == "beda")
+        self.assertNotIn("MaxDNS Shadowsocks",
+                         dict(self.output.slowdns(usr)))
+        links = dict(self.output.links(usr))
+        self.assertIn("Method : chacha20-ietf-poly1305",
+                      links["Shadowsocks WS TLS"])
+
+    def test_panel_ss_uuid_password(self):
+        sections = dict(self.output.slowdns({
+            "username": "panelss",
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "protocols": ["shadowsocks"]}))
+        self.assertIn(
+            "password=11111111-2222-3333-4444-555555555555"
+            "&method=aes-128-gcm", sections["MaxDNS Shadowsocks"])
+
+    def test_rantai_putus_sembunyi(self):
+        # Upstream bukan 443.
+        self.write_front("-max-domain ns-max.sg.example.id "
+                         "-max-privkey-file %s/max.key "
+                         "-max-upstream 127.0.0.1:2222 " % self.base)
+        cfg = self.output.discover_config(self.output.load_config())
+        self.assertEqual(cfg["max_ns"], "")
+        self.assertEqual(cfg["max_key"], "")
+        # Tanpa flag -max-domain (config lama tidak cukup).
+        self.write_front("")
+        cfg = self.output.discover_config(self.output.load_config())
+        self.assertEqual(cfg["max_ns"], "")
+        # max.pub bukan 64 hex.
+        (self.base / "max.pub").write_text("bukan-hex\n")
+        self.write_front()
+        cfg = self.output.discover_config(self.output.load_config())
+        self.assertEqual(cfg["max_ns"], "")
+        self.assertEqual(cfg["max_key"], "")
+
+    def test_modal_filter_memuat_maxdns(self):
+        self.assertIn("DNSTT|MaxDNS|Catatan", self.output.INJECT_JS)
+        inject = (ROOT / "slowdns-inject.js").read_text()
+        self.assertIn("DNSTT|MaxDNS|Catatan", inject)
+
+
 class SetupSlowdnsMockTest(unittest.TestCase):
     """Regresi setup: .pub yatim, sslh lama, tuning persisten."""
 
@@ -248,7 +372,11 @@ class SetupSlowdnsMockTest(unittest.TestCase):
             "#!/bin/sh\n"
             "while [ $# -gt 0 ]; do case \"$1\" in\n"
             " -privkey-file) echo priv-baru > \"$2\"; shift 2;;\n"
-            " -pubkey-file) echo pub-baru > \"$2\"; shift 2;;\n"
+            # max.pub harus 64 hex supaya rantai MaxDNS generik
+            # ikut terpasang di mock ini.
+            " -pubkey-file) case \"$2\" in *max.pub*) "
+            "printf '%064d\\n' 0 > \"$2\";; "
+            "*) echo pub-baru > \"$2\";; esac; shift 2;;\n"
             " *) shift;; esac; done\n")
         stub.chmod(0o755)
         os.environ["RZ_SLOWDNS_BIN"] = str(stub)
@@ -316,6 +444,41 @@ class SetupSlowdnsMockTest(unittest.TestCase):
         self.assertIn("--dport 53", unit)
         self.assertFalse(self.setup.apply_network_tuning())
 
+    def test_ss_ws_ditambah_bila_absen(self):
+        xray = self.base / "xray.json"
+        xray.write_text(json.dumps({"inbounds": [{
+            "tag": "vless-ws", "listen": "127.0.0.1", "port": 10001,
+            "protocol": "vless",
+            "settings": {"clients": [{
+                "id": "11111111-2222-3333-4444-555555555555",
+                "email": "aku"}], "decryption": "none"},
+            "streamSettings": {"network": "ws",
+                               "wsSettings": {"path": "/vless-ws"}}}]}))
+        self.setup.setup_xray(self.setup.names("panel.example.id"))
+        cfg = json.loads(xray.read_text())
+        ss = [ib for ib in cfg["inbounds"] if ib.get("tag") == "ss-ws"]
+        self.assertEqual(len(ss), 1)
+        self.assertEqual(ss[0]["port"], 10004)
+        self.assertEqual(ss[0]["protocol"], "shadowsocks")
+        self.assertEqual(
+            ss[0]["streamSettings"]["wsSettings"]["path"], "/ss-ws")
+
+    def test_ss_ws_existing_tidak_ditulis_ulang(self):
+        xray = self.base / "xray.json"
+        existing = {
+            "tag": "ss-ws", "listen": "127.0.0.1", "port": 10007,
+            "protocol": "shadowsocks",
+            "settings": {"clients": [{
+                "email": "maxdns", "password": "fixture-pass",
+                "method": "aes-128-gcm"}], "network": "tcp,udp"},
+            "streamSettings": {"network": "ws",
+                               "wsSettings": {"path": "/ss-ws"}}}
+        xray.write_text(json.dumps({"inbounds": [existing]}))
+        self.setup.setup_xray(self.setup.names("panel.example.id"))
+        cfg = json.loads(xray.read_text())
+        ss = [ib for ib in cfg["inbounds"] if ib.get("tag") == "ss-ws"]
+        self.assertEqual(ss, [existing])
+
     def test_unit_generik_tanpa_loopback_tanpa_hc_surya(self):
         n = self.setup.names("panel.example.id")
         self.setup.setup_slowdns_service(n, "203.0.113.10")
@@ -329,6 +492,11 @@ class SetupSlowdnsMockTest(unittest.TestCase):
         self.assertEqual(cfg["hc_ns"], "")
         self.assertEqual(cfg["surya_ns"], "")
         self.assertEqual(cfg["ft_ns"], "x1ft-panel.example.id")
+        # MaxDNS generik terpasang: flag lengkap + config max_ns.
+        self.assertIn("-max-domain ns-max.panel.example.id", unit)
+        self.assertIn("-max-upstream 127.0.0.1:443", unit)
+        self.assertEqual(cfg["max_ns"], "ns-max.panel.example.id")
+        self.assertEqual(cfg["max_key"], "0" * 64)
 
 
 if __name__ == "__main__":

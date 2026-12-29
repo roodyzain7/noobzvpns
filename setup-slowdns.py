@@ -7,6 +7,9 @@
 #   1. inbound Xray SlowDNS (1FTunnel WS 10090-10092, TCP 10086-10088,
 #      mux 10089, DNSTT 5353-5355; vless-dnstt bawaan panel dipindah
 #      dari UDP 53 ke 127.0.0.1:5353), client disinkron dari akun ada.
+#      Inbound Shadowsocks ss-ws 10004 ditambah hanya bila belum ada
+#      inbound SS WS /ss-ws (existing manual tidak ditulis ulang),
+#      supaya output MaxDNS Shadowsocks punya jalur SS WS TLS.
 #      Backup + validasi config dulu, restart xray hanya bila berubah.
 #   2. kunci 1FTunnel dibuat bila belum ada; file .key/.pub yang
 #      sudah ada (termasuk .pub yatim) tidak pernah ditimpa, jadi
@@ -183,6 +186,16 @@ def custom_output_config(n, dns_ip, old):
     hc_ok = (_flag(front, "-hc-forward") == "127.0.0.1:5301"
              and _binary_executable(hc))
     surya_ok = bool(surya_pair[0]) and _binary_executable(surya)
+    # MaxDNS hanya bila rantai lengkap: flag -max-domain +
+    # max.pub pasangan -max-privkey-file 64 hex + upstream
+    # loopback 443 + binary front executable. Config lama saja
+    # tidak membuat output/NS MaxDNS tampil.
+    max_key = _pubkey_for_privkey(_flag(front, "-max-privkey-file"))
+    max_ok = bool(_binary_executable(front)
+                  and _flag(front, "-max-domain")
+                  and _flag(front, "-max-upstream") in (
+                      "127.0.0.1:443", "localhost:443", "[::1]:443")
+                  and re.fullmatch(r"[0-9a-fA-F]{64}", max_key or ""))
     return {
         "host": n["host"],
         "dns": dns_ip or old.get("dns", ""),
@@ -200,9 +213,8 @@ def custom_output_config(n, dns_ip, old):
                    or _read_text("/etc/slowdns-xq-test/key.pub")
                    or old.get("ft_key", "")),
         "dnstt_ns": dnstt_pair[0],
-        "max_ns": _flag(front, "-max-domain") or old.get("max_ns", ""),
-        "max_key": (_pubkey_for_privkey(_flag(front, "-max-privkey-file"))
-                    or old.get("max_key", "")),
+        "max_ns": _flag(front, "-max-domain") if max_ok else "",
+        "max_key": max_key if max_ok else "",
     }
 
 # ---------- 1. inbound Xray ----------
@@ -261,16 +273,42 @@ def inbound_templates(n):
     return out
 
 def collect_clients(inbounds):
-    clients = {"vless": {}, "vmess": {}, "trojan": {}}
+    clients = {"vless": {}, "vmess": {}, "trojan": {}, "shadowsocks": {}}
     for ib in inbounds:
         proto = ib.get("protocol")
         if proto not in clients:
             continue
         for c in (ib.get("settings") or {}).get("clients") or []:
-            key = (c.get("id") or c.get("password") or "", c.get("email") or "")
+            if not isinstance(c, dict):
+                continue
+            key = (c.get("id") or c.get("password") or "",
+                   c.get("email") or "", c.get("method") or "")
             if key[0] and key not in clients[proto]:
                 clients[proto][key] = copy.deepcopy(c)
     return {p: list(v.values()) for p, v in clients.items()}
+
+def ss_ws_inbound(clients):
+    """Inbound Shadowsocks WS /ss-ws port 10004 (route front
+    /ss-ws=127.0.0.1:10004 + tujuan MaxDNS upstream 443 lewat
+    HAProxy). Client SS yang sudah ada ikut dibawa."""
+    return {"tag": "ss-ws", "listen": "127.0.0.1", "port": 10004,
+            "protocol": "shadowsocks",
+            "settings": {"clients": copy.deepcopy(clients),
+                         "network": "tcp,udp"},
+            "streamSettings": {"network": "websocket",
+                               "wsSettings": {"path": "/ss-ws"}},
+            "sniffing": {"enabled": True,
+                         "destOverride": ["http", "tls"]}}
+
+def has_ss_ws(inbounds):
+    for ib in inbounds:
+        if not isinstance(ib, dict) or ib.get("protocol") != "shadowsocks":
+            continue
+        ws_path = ((ib.get("streamSettings") or {})
+                   .get("wsSettings") or {}).get("path", "")
+        if ib.get("tag") == "ss-ws" or ws_path == "/ss-ws":
+            return True
+    return False
 
 def setup_xray(n):
     if not os.path.exists(XRAY_CONFIG):
@@ -313,6 +351,20 @@ def setup_xray(n):
         inbounds.append(ib)
         changed = True
         log("inbound", tag, "ditambahkan")
+    # Shadowsocks WS: panel lama belum tentu membuat inbound
+    # ss-ws, padahal route front /ss-ws + MaxDNS membutuhkannya.
+    # Tambah HANYA bila belum ada inbound SS WS /ss-ws sama
+    # sekali; ss-ws existing (mis. manual port 10007 di 109)
+    # tidak pernah ditulis ulang port/client-nya.
+    if not has_ss_ws(inbounds):
+        if any(isinstance(ib, dict) and ib.get("port") == 10004
+               for ib in inbounds):
+            log("PERINGATAN: port 10004 sudah dipakai inbound lain,"
+                " ss-ws tidak ditambahkan (MaxDNS belum lengkap)")
+        else:
+            inbounds.append(ss_ws_inbound(clients.get("shadowsocks", [])))
+            changed = True
+            log("inbound ss-ws ditambahkan")
     if not changed:
         log("inbound Xray SlowDNS sudah lengkap, tidak berubah")
         return
@@ -595,6 +647,13 @@ def setup_slowdns_service(n, dns_ip):
     if not surya_ok:
         log("Surya loopback belum terpasang (binary tertutup tidak dibundel),"
             " output/NS Surya tidak ditampilkan")
+    # MaxDNS generik hanya bila max.pub benar 64 hex; .pub yatim
+    # rusak tidak boleh membuat flag/output MaxDNS palsu.
+    max_ok = bool(re.fullmatch(r"[0-9a-fA-F]{64}", max_key or ""))
+    if not max_ok:
+        log("PERINGATAN: kunci MaxDNS belum lengkap/bukan 64 hex,"
+            " flag/output/NS MaxDNS tidak dipasang")
+        max_key = ""
     cfg = {"host": n["host"],
            "dns": dns_ip or old.get("dns", ""),
            "hc_ns": n["hc_ns"] if hc_ok else "", "hc_key": hc_key,
@@ -602,8 +661,8 @@ def setup_slowdns_service(n, dns_ip):
            "surya_key": surya_key,
            "ft_ns": n["ft_ns"], "ft_key": ft_key or old.get("ft_key", ""),
            "dnstt_ns": n["dnstt_ns"],
-           "max_ns": n["max_ns"] if max_key else "",
-           "max_key": max_key or old.get("max_key", "")}
+           "max_ns": n["max_ns"] if max_ok else "",
+           "max_key": max_key}
     if write_if_changed(cfg_path, json.dumps(cfg, indent=2) + "\n"):
         if old and old.get("host") and old.get("host") != n["host"]:
             log("slowdns-output.json diperbarui, domain",
@@ -741,7 +800,7 @@ def main():
     if custom_unit:
         _unit, front = custom_front()
         ns_list = [cfg.get(k, "") for k in
-                   ("hc_ns", "surya_ns", "ft_ns", "dnstt_ns")]
+                   ("hc_ns", "surya_ns", "ft_ns", "dnstt_ns", "max_ns")]
         # Nameserver positional front custom (token sebelum upstream).
         if len(front) >= 2 and "." in front[-2]:
             ns_list.append(front[-2])

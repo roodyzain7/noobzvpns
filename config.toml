@@ -25,7 +25,8 @@ local_host = ["443"]
 # string sensitive case
 tls_version = "AUTO"
 # ssl key and certificate.
-# default is using self-signed certificate by noobz-id
+# install.sh membuat cert self-signed baru per VPS bila file ini
+# belum ada, dan tidak menimpanya saat reinstall/upgrade.
 # format path of the (.pem) file
 # you can use your own ssl key & certificate if you want.
 key_pem = "/etc/noobzvpns/key.pem"

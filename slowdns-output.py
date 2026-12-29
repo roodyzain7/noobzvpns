@@ -15,7 +15,7 @@ REPO = "roodyzain7/noobzvpns"
 def load_config(path=CONFIG_PATH):
     cfg = {"host": "", "dns": "", "hc_ns": "", "hc_key": "",
            "surya_ns": "", "surya_key": "", "ft_ns": "", "ft_key": "",
-           "dnstt_ns": ""}
+           "dnstt_ns": "", "max_ns": "", "max_key": ""}
     try:
         with open(path) as f:
             data = json.load(f)
@@ -199,6 +199,32 @@ def discover_config(cfg):
     cfg["dnstt_ns"] = dnstt_pair[0] if (front_ok
                                         and dnstt_pair[1].endswith(":5353")) else ""
 
+    # MaxDNS Shadowsocks: hanya bila rantai lengkap di unit front
+    # yang benar-benar terpasang — flag -max-domain, max.pub
+    # pasangan -max-privkey-file terbaca 64 hex, dan
+    # -max-upstream loopback 443 (tujuan link SS WS TLS).
+    # Nilai config lama saja tidak cukup: tanpa flag/upstream 443
+    # link maxdns:// adalah jalur mati, jadi dikosongkan.
+    # Tanpa -max-privkey-file binary memakai kunci utama, jadi
+    # pubkey-nya pasangan -privkey-file.
+    max_domain = _flag(front_tokens, "-max-domain")
+    max_upstream = _flag(front_tokens, "-max-upstream")
+    max_privkey = _flag(front_tokens, "-max-privkey-file")
+    max_key = (_pubkey_for_privkey(max_privkey)
+               or _first_pubkey("RZ_SLOWDNS_MAX_PUBKEY_FILE", (
+                   "/etc/noobzvpns/slowdns-keys/max.pub",
+                   "/etc/slowdns-xq-test/max.pub",
+                   "/root/slowdns-1ftunnel/max.pub"))
+               or ("" if max_privkey else
+                   _pubkey_for_privkey(_flag(front_tokens, "-privkey-file"))))
+    max_ok = bool(front_ok and max_domain
+                  and max_upstream in ("127.0.0.1:443", "localhost:443",
+                                       "[::1]:443")
+                  and re.fullmatch(r"[0-9a-fA-F]{64}", max_key or ""))
+    cfg["max_ns"] = max_domain if max_ok else ""
+    cfg["max_key"] = max_key if max_ok else ""
+    cfg["max_upstream"] = max_upstream if max_ok else ""
+
     routes = {}
     for item in _flag(front_tokens, "-xray-route").split(","):
         if "=" in item:
@@ -221,6 +247,7 @@ HC_NS, HC_KEY = CFG["hc_ns"], CFG["hc_key"]
 SURYA_NS, SURYA_KEY = CFG["surya_ns"], CFG["surya_key"]
 FT_NS, FT_KEY = CFG["ft_ns"], CFG["ft_key"]
 DNSTT_NS = CFG["dnstt_ns"]
+MAX_NS, MAX_KEY = CFG["max_ns"], CFG["max_key"]
 ROUTES = CFG.get("routes") or {}
 # DNSTT hanya VLESS yang ditampilkan: parser DeemXray menolak
 # import DNSTT VMess dan Trojan (terbukti di HP 18 Des 2026).
@@ -321,8 +348,129 @@ def slowdns_status():
         pass
     return {"services": services, "last_query": last, "online": online}
 
+# ---------- akun Shadowsocks ----------
+# Panel lama belum tentu punya konsep akun SS: di 109 akun SS dibuat
+# manual di inbound ss-ws Xray. Jadi client SS dibaca juga dari
+# config Xray (state yang ada) dan digabung ke daftar/output akun
+# panel. Password SS hanya dipakai server-side untuk membuat link
+# output (sama seperti uuid akun lain); daftar user tidak
+# menampilkannya.
+SS_DEFAULT_METHOD = "aes-128-gcm"
+
+def ss_clients():
+    """Client Shadowsocks WS /ss-ws dari config Xray.
+
+    [{username, email, password, method}]; kosong bila config
+    tidak ada/tidak terbaca. Hanya inbound WS path /ss-ws (atau
+    tag ss-ws) — inbound SS lain bukan jalur link WS/MaxDNS ini.
+    """
+    path = os.environ.get("RZ_XRAY_CONFIG",
+                          "/usr/local/etc/xray/config.json")
+    try:
+        with open(path) as f:
+            cfg = json.load(f)
+    except Exception:
+        return []
+    out = []
+    for ib in cfg.get("inbounds") or []:
+        if not isinstance(ib, dict) or ib.get("protocol") != "shadowsocks":
+            continue
+        stream = ib.get("streamSettings") or {}
+        ws_path = (stream.get("wsSettings") or {}).get("path", "")
+        if ib.get("tag") != "ss-ws" and ws_path != "/ss-ws":
+            continue
+        settings = ib.get("settings") or {}
+        for c in settings.get("clients") or []:
+            if not isinstance(c, dict):
+                continue
+            password = str(c.get("password") or "")
+            if not password:
+                continue
+            email = str(c.get("email") or "")
+            out.append({
+                "username": email.split("@")[0] if email else "",
+                "email": email,
+                "password": password,
+                "method": str(c.get("method")
+                              or settings.get("method") or ""),
+            })
+    return out
+
+def ss_creds(u):
+    """(password, method) akun SS user panel/sintetis, atau ("", "").
+
+    Urutan: field eksplisit di data user, client ss-ws config Xray
+    yang emailnya cocok username, lalu pola panel lama
+    (protocols memuat shadowsocks + uuid sebagai password, method
+    bawaan aes-128-gcm seperti inbound ss-ws setup).
+    """
+    protocols = [str(p).lower() for p in u.get("protocols", [])]
+    is_ss = any(p in protocols for p in ("shadowsocks", "ss"))
+    nested = u.get("shadowsocks") or u.get("ss") or {}
+    if not isinstance(nested, dict):
+        nested = {}
+    password = str(u.get("_ss_password") or nested.get("password")
+                   or u.get("ss_password")
+                   or u.get("shadowsocks_password") or "")
+    method = str(u.get("_ss_method") or nested.get("method")
+                 or u.get("ss_method")
+                 or u.get("shadowsocks_method") or "")
+    if not password and is_ss:
+        password = str(u.get("password") or "")
+        method = method or str(u.get("method") or "")
+    if is_ss or password:
+        name = str(u.get("username") or "")
+        for c in ss_clients():
+            if name and name in (c["username"], c["email"]):
+                password = password or c["password"]
+                method = method or c["method"]
+                break
+    if is_ss and not password:
+        password = str(u.get("uuid") or "")
+    if not password:
+        return "", ""
+    return password, method or SS_DEFAULT_METHOD
+
+def merged_users(panel_users):
+    """Akun panel + akun SS ss-ws yang tidak ada di panel.
+
+    Akun panel yang namanya sama dengan client SS diperkaya
+    protokol/credential SS-nya; akun SS manual (mis. maxdns di
+    109) tampil sebagai akun shadowsocks sendiri.
+    """
+    users = [dict(u) for u in panel_users or []]
+    by_name = {str(u.get("username") or ""): u for u in users}
+    for c in ss_clients():
+        name = c["username"]
+        if not name:
+            continue
+        if name in by_name:
+            u = by_name[name]
+            protocols = list(u.get("protocols") or [])
+            if not any(str(p).lower() in ("shadowsocks", "ss")
+                       for p in protocols):
+                protocols.append("shadowsocks")
+                u["protocols"] = protocols
+            u.setdefault("_ss_password", c["password"])
+            u.setdefault("_ss_method", c["method"])
+        else:
+            u = {"username": name, "uuid": "",
+                 "protocols": ["shadowsocks"], "expiredText": "-",
+                 "_ss_password": c["password"],
+                 "_ss_method": c["method"]}
+            users.append(u)
+            by_name[name] = u
+    return users
+
+def public_user(u):
+    """User untuk daftar: tanpa credential SS internal."""
+    return {k: v for k, v in u.items()
+            if not k.startswith("_")
+            and k not in ("shadowsocks", "ss", "ss_password",
+                          "shadowsocks_password")}
+
 def links(u):
-    name, uuid, out = u["username"], u["uuid"], []
+    name, uuid, out = u["username"], u.get("uuid", ""), []
     for p in u.get("protocols", []):
         if p == "vless":
             out.append((f"VLESS WS TLS", f"vless://{uuid}@{HOST}:443?encryption=none&security=tls&type=ws&host={HOST}&path=%2Fvless-ws#{name}"))
@@ -332,10 +480,16 @@ def links(u):
             out.append(("VMess WS TLS", "vmess://" + base64.b64encode(json.dumps(cfg).encode()).decode()))
         elif p == "trojan":
             out.append(("Trojan WS TLS", f"trojan://{uuid}@{HOST}:443?security=tls&type=ws&host={HOST}&path=%2Ftrojan-ws#{name}"))
+    ss_password, ss_method = ss_creds(u)
+    if ss_password and HOST:
+        raw = f"{ss_method}:{ss_password}@{HOST}:443"
+        out.append(("Shadowsocks WS TLS",
+                    "ss://" + base64.b64encode(raw.encode()).decode()
+                    + f"#{name}\nMethod : {ss_method}\nPath   : /ss-ws"))
     return out
 
 def slowdns(u):
-    name, uuid, out = u["username"], u["uuid"], []
+    name, uuid, out = u["username"], u.get("uuid", ""), []
     protocols = u.get("protocols", [])
     # SlowDNS HC: binary HC resmi loopback -> sslh 2222. VLESS
     # type=tcp port 443 lewat mux raw (--anyprot), VMess/Trojan
@@ -427,6 +581,22 @@ def slowdns(u):
                     f"&utls=none#{name}-DNSTT\n"
                     f"Nameserver : {DNSTT_NS}\n"
                     "Type       : CAA"))
+    # MaxDNS Shadowsocks: hanya bila rantai MaxDNS lengkap
+    # (MAX_NS/MAX_KEY dari discover_config: flag -max-domain +
+    # max.pub 64 hex + upstream loopback 443) DAN method akun
+    # aes-128-gcm. Domain/pubkey dari unit/file live, tidak
+    # di-hardcode. Password di-persen-encode supaya karakter
+    # khusus tidak merusak query link (password biasa tetap
+    # tampil apa adanya, format persis).
+    ss_password, ss_method = ss_creds(u)
+    if ss_password and ss_method == "aes-128-gcm" \
+            and MAX_NS and MAX_KEY and HOST:
+        out.append(("MaxDNS Shadowsocks",
+                    f"maxdns://{MAX_KEY}@{HOST}:53?domain={MAX_NS}"
+                    "&mode=max&resolver=auto&proto=shadowsocks"
+                    f"&password={urllib.parse.quote(ss_password, safe='')}"
+                    f"&method=aes-128-gcm&addr={HOST}&port=443"
+                    f"&sni={HOST}&path=%2Fss-ws&net=ws&tls=1#maxss"))
     return out
 
 def anti_bengong():
@@ -509,7 +679,7 @@ async function show(n){const d=await (await fetch('/slowdns/api/output?user='+en
 list().catch(loginForm);
 </script></html>"""
 
-INJECT_JS = '// ROODYZAIN SlowDNS di dalam panel: menu SlowDNS di bottom-nav +\n// output SlowDNS/DNSTT di modal Configuration Links. Memakai sesi\n// panel yang sudah login (token localStorage + cookie sid), jadi\n// tidak ada login kedua. API: /panel/slowdns/api/* (slowdns-output.py).\n(function () {\n"use strict";\nif (window.__rzSlowdns) return;\nwindow.__rzSlowdns = true;\nvar API = "/panel/slowdns/api";\nfunction tok() { return localStorage.getItem("accessToken") || ""; }\nfunction api(path, opts) {\n  opts = opts || {};\n  opts.headers = Object.assign({}, opts.headers, { "Authorization": "Bearer " + tok() });\n  return fetch(API + path, opts);\n}\nfunction esc(s) {\n  return String(s == null ? "" : s).replace(/[&<>"\']/g, function (c) {\n    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", \'"\': "&quot;", "\'": "&#39;" }[c];\n  });\n}\nfunction copyText(v, btn) {\n  function done() { var t = btn.textContent; btn.textContent = "Tersalin"; setTimeout(function () { btn.textContent = t; }, 1500); }\n  if (navigator.clipboard && navigator.clipboard.writeText) {\n    navigator.clipboard.writeText(v).then(done).catch(function () { fb(); });\n  } else fb();\n  function fb() {\n    var ta = document.createElement("textarea"); ta.value = v;\n    document.body.appendChild(ta); ta.select();\n    try { document.execCommand("copy"); } catch (e) {}\n    document.body.removeChild(ta); done();\n  }\n}\nfunction sectionHtml(s) {\n  return \'<div style="border:1px solid var(--border,#334155);border-radius:12px;padding:14px;background:rgba(255,255,255,.02);margin-top:12px;text-align:left">\'\n    + \'<div style="font-weight:700;margin-bottom:8px">◇ \' + esc(s[0]) + \'</div>\'\n    + \'<div style="font-family:monospace;font-size:12px;word-break:break-all;white-space:pre-wrap;background:rgba(0,0,0,.25);padding:10px;border-radius:8px">\' + esc(s[1]) + \'</div>\'\n    + \'<button type="button" class="btn-sm btn-primary rz-copy" data-v="\' + esc(s[1]) + \'" style="margin-top:8px;padding:8px 16px">Salin</button></div>\';\n}\nfunction bindCopy(root) {\n  root.querySelectorAll(".rz-copy").forEach(function (b) {\n    if (b.dataset.rzBound) return; b.dataset.rzBound = "1";\n    b.addEventListener("click", function () { copyText(b.getAttribute("data-v"), b); });\n  });\n}\nfunction card(title, inner) {\n  return \'<div style="border:1px solid var(--border,#334155);border-radius:14px;padding:16px;background:var(--card,rgba(17,25,40,.65));margin-bottom:14px;text-align:left">\'\n    + \'<div style="font-weight:700;margin-bottom:10px">◇ \' + esc(title) + \'</div>\' + inner + \'</div>\';\n}\nvar view = null;\nfunction render(html) { if (view) { view.innerHTML = html; bindCopy(view); } }\nfunction showSections(name, sections) {\n  render(\'<button type="button" class="btn-sm btn-secondary" id="rzBack" style="padding:8px 16px;margin-bottom:12px">Kembali</button>\'\n    + card(name, sections.map(sectionHtml).join("")));\n  document.getElementById("rzBack").addEventListener("click", loadView);\n}\nasync function loadView() {\n  render(card("SlowDNS", "Memuat..."));\n  try {\n    var st = await (await api("/status")).json();\n    var svc = Object.keys(st.services).map(function (k) {\n      return esc(k) + ": " + (st.services[k] === "active" ? "jalan" : "<b>" + esc(st.services[k]) + "</b>");\n    }).join("<br>");\n    var users = (await (await api("/users")).json()).users || [];\n    var html = card("Status SlowDNS",\n        \'<div style="color:var(--muted,#94a3b8);font-size:13px;line-height:1.7">\' + svc\n        + "<br>Query terakhir: " + esc(st.last_query)\n        + "<br>Akun online (15 menit terakhir): " + (st.online.length ? esc(st.online.join(", ")) : "tidak ada") + "</div>"\n        + \'<button type="button" class="btn-sm btn-secondary" id="rzRefresh" style="margin-top:10px;padding:8px 16px">Refresh status</button>\')\n      + card("Akun Trial",\n        \'<div style="color:var(--muted,#94a3b8);font-size:13px;margin-bottom:10px">Buat akun trial 1 hari (VLESS+VMess+Trojan), output langsung tampil.</div>\'\n        + \'<button type="button" class="btn-sm btn-primary" id="rzTrial" style="padding:10px 18px">Buat trial 1 hari</button>\');\n    html += users.length ? users.map(function (u) {\n      return card(u.username,\n        \'<div style="color:var(--muted,#94a3b8);font-size:13px;margin-bottom:10px">\'\n        + esc((u.protocols || []).join(", ")) + "<br>Expired: " + esc(u.expiredText || "-") + "</div>"\n        + \'<button type="button" class="btn-sm btn-primary rz-out" data-u="\' + esc(u.username) + \'" style="padding:10px 18px">Lihat output</button>\');\n    }).join("") : card("Akun", "Tidak ada akun Xray.");\n    render(html);\n    document.getElementById("rzRefresh").addEventListener("click", loadView);\n    document.getElementById("rzTrial").addEventListener("click", async function () {\n      this.disabled = true; this.textContent = "Membuat...";\n      var r = await api("/trial", { method: "POST" });\n      var d = await r.json().catch(function () { return {}; });\n      if (!r.ok) { alert(d.error || "Gagal membuat trial"); loadView(); return; }\n      showSections(d.username, d.sections);\n    });\n    view.querySelectorAll(".rz-out").forEach(function (b) {\n      b.addEventListener("click", async function () {\n        var d = await (await api("/output?user=" + encodeURIComponent(b.dataset.u))).json();\n        showSections(b.dataset.u, d.sections || []);\n      });\n    });\n  } catch (e) {\n    render(card("SlowDNS", "Gagal memuat. Pastikan sudah login panel, lalu refresh."));\n  }\n}\nfunction ensureMenu() {\n  var nav = document.querySelector(".bottom-nav");\n  if (!nav || document.getElementById("navSlowdns")) return;\n  view = document.createElement("div");\n  view.id = "slowdns-view"; view.className = "view-section";\n  var anchor = document.getElementById("settings-view");\n  if (anchor && anchor.parentNode) anchor.parentNode.appendChild(view);\n  else return;\n  var btn = document.createElement("button");\n  btn.type = "button"; btn.className = "bottom-nav-item"; btn.id = "navSlowdns";\n  btn.innerHTML = \'<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle>\'\n    + \'<path d="M3 12h18M12 3c2.5 2.6 3.9 5.7 3.9 9S14.5 18.4 12 21c-2.5-2.6-3.9-5.7-3.9-9S9.5 5.6 12 3z"></path></svg>\'\n    + \'<span class="nav-label">SlowDNS</span>\';\n  btn.addEventListener("click", function () {\n    if (typeof switchTab === "function") switchTab(btn, "slowdns-view");\n    loadView();\n  });\n  nav.appendChild(btn);\n}\n// Output SlowDNS/DNSTT sekalian di modal Configuration Links panel.\nfunction currentUser() {\n  try { return xrayCurrentUser || ""; } catch (e) { return ""; }\n}\nfunction injectModal() {\n  document.querySelectorAll(".swal2-popup").forEach(function (popup) {\n    var title = popup.querySelector(".swal2-title");\n    if (!title || title.textContent.indexOf("Configuration Links") < 0) return;\n    if (popup.querySelector(".rz-slowdns-modal")) return;\n    var user = currentUser();\n    if (!user) return;\n    var box = document.createElement("div");\n    box.className = "rz-slowdns-modal";\n    box.innerHTML = \'<div style="margin-top:12px;color:var(--muted,#94a3b8);font-size:13px">Memuat SlowDNS/DNSTT...</div>\';\n    var container = popup.querySelector("[data-xray-config]") || popup.querySelector(".swal2-html-container");\n    if (!container) return;\n    container.appendChild(box);\n    api("/output?user=" + encodeURIComponent(user)).then(function (r) { return r.json(); })\n      .then(function (d) {\n        // Modal sudah menampilkan link WS; di sini SlowDNS/DNSTT saja.\n        var secs = (d.sections || []).filter(function (s) {\n          return /SlowDNS|HC|Surya|1FTunnel|DNSTT|Catatan/.test(s[0]);\n        });\n        box.innerHTML = secs.map(sectionHtml).join("");\n        bindCopy(box);\n      })\n      .catch(function () { box.innerHTML = ""; });\n  });\n}\nvar obs = new MutationObserver(function () { ensureMenu(); injectModal(); });\nobs.observe(document.documentElement, { childList: true, subtree: true });\ndocument.addEventListener("DOMContentLoaded", function () { ensureMenu(); });\nensureMenu();\n})();\n'
+INJECT_JS = '// ROODYZAIN SlowDNS di dalam panel: menu SlowDNS di bottom-nav +\n// output SlowDNS/DNSTT di modal Configuration Links. Memakai sesi\n// panel yang sudah login (token localStorage + cookie sid), jadi\n// tidak ada login kedua. API: /panel/slowdns/api/* (slowdns-output.py).\n(function () {\n"use strict";\nif (window.__rzSlowdns) return;\nwindow.__rzSlowdns = true;\nvar API = "/panel/slowdns/api";\nfunction tok() { return localStorage.getItem("accessToken") || ""; }\nfunction api(path, opts) {\n  opts = opts || {};\n  opts.headers = Object.assign({}, opts.headers, { "Authorization": "Bearer " + tok() });\n  return fetch(API + path, opts);\n}\nfunction esc(s) {\n  return String(s == null ? "" : s).replace(/[&<>"\']/g, function (c) {\n    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", \'"\': "&quot;", "\'": "&#39;" }[c];\n  });\n}\nfunction copyText(v, btn) {\n  function done() { var t = btn.textContent; btn.textContent = "Tersalin"; setTimeout(function () { btn.textContent = t; }, 1500); }\n  if (navigator.clipboard && navigator.clipboard.writeText) {\n    navigator.clipboard.writeText(v).then(done).catch(function () { fb(); });\n  } else fb();\n  function fb() {\n    var ta = document.createElement("textarea"); ta.value = v;\n    document.body.appendChild(ta); ta.select();\n    try { document.execCommand("copy"); } catch (e) {}\n    document.body.removeChild(ta); done();\n  }\n}\nfunction sectionHtml(s) {\n  return \'<div style="border:1px solid var(--border,#334155);border-radius:12px;padding:14px;background:rgba(255,255,255,.02);margin-top:12px;text-align:left">\'\n    + \'<div style="font-weight:700;margin-bottom:8px">◇ \' + esc(s[0]) + \'</div>\'\n    + \'<div style="font-family:monospace;font-size:12px;word-break:break-all;white-space:pre-wrap;background:rgba(0,0,0,.25);padding:10px;border-radius:8px">\' + esc(s[1]) + \'</div>\'\n    + \'<button type="button" class="btn-sm btn-primary rz-copy" data-v="\' + esc(s[1]) + \'" style="margin-top:8px;padding:8px 16px">Salin</button></div>\';\n}\nfunction bindCopy(root) {\n  root.querySelectorAll(".rz-copy").forEach(function (b) {\n    if (b.dataset.rzBound) return; b.dataset.rzBound = "1";\n    b.addEventListener("click", function () { copyText(b.getAttribute("data-v"), b); });\n  });\n}\nfunction card(title, inner) {\n  return \'<div style="border:1px solid var(--border,#334155);border-radius:14px;padding:16px;background:var(--card,rgba(17,25,40,.65));margin-bottom:14px;text-align:left">\'\n    + \'<div style="font-weight:700;margin-bottom:10px">◇ \' + esc(title) + \'</div>\' + inner + \'</div>\';\n}\nvar view = null;\nfunction render(html) { if (view) { view.innerHTML = html; bindCopy(view); } }\nfunction showSections(name, sections) {\n  render(\'<button type="button" class="btn-sm btn-secondary" id="rzBack" style="padding:8px 16px;margin-bottom:12px">Kembali</button>\'\n    + card(name, sections.map(sectionHtml).join("")));\n  document.getElementById("rzBack").addEventListener("click", loadView);\n}\nasync function loadView() {\n  render(card("SlowDNS", "Memuat..."));\n  try {\n    var st = await (await api("/status")).json();\n    var svc = Object.keys(st.services).map(function (k) {\n      return esc(k) + ": " + (st.services[k] === "active" ? "jalan" : "<b>" + esc(st.services[k]) + "</b>");\n    }).join("<br>");\n    var users = (await (await api("/users")).json()).users || [];\n    var html = card("Status SlowDNS",\n        \'<div style="color:var(--muted,#94a3b8);font-size:13px;line-height:1.7">\' + svc\n        + "<br>Query terakhir: " + esc(st.last_query)\n        + "<br>Akun online (15 menit terakhir): " + (st.online.length ? esc(st.online.join(", ")) : "tidak ada") + "</div>"\n        + \'<button type="button" class="btn-sm btn-secondary" id="rzRefresh" style="margin-top:10px;padding:8px 16px">Refresh status</button>\')\n      + card("Akun Trial",\n        \'<div style="color:var(--muted,#94a3b8);font-size:13px;margin-bottom:10px">Buat akun trial 1 hari (VLESS+VMess+Trojan), output langsung tampil.</div>\'\n        + \'<button type="button" class="btn-sm btn-primary" id="rzTrial" style="padding:10px 18px">Buat trial 1 hari</button>\');\n    html += users.length ? users.map(function (u) {\n      return card(u.username,\n        \'<div style="color:var(--muted,#94a3b8);font-size:13px;margin-bottom:10px">\'\n        + esc((u.protocols || []).join(", ")) + "<br>Expired: " + esc(u.expiredText || "-") + "</div>"\n        + \'<button type="button" class="btn-sm btn-primary rz-out" data-u="\' + esc(u.username) + \'" style="padding:10px 18px">Lihat output</button>\');\n    }).join("") : card("Akun", "Tidak ada akun Xray.");\n    render(html);\n    document.getElementById("rzRefresh").addEventListener("click", loadView);\n    document.getElementById("rzTrial").addEventListener("click", async function () {\n      this.disabled = true; this.textContent = "Membuat...";\n      var r = await api("/trial", { method: "POST" });\n      var d = await r.json().catch(function () { return {}; });\n      if (!r.ok) { alert(d.error || "Gagal membuat trial"); loadView(); return; }\n      showSections(d.username, d.sections);\n    });\n    view.querySelectorAll(".rz-out").forEach(function (b) {\n      b.addEventListener("click", async function () {\n        var d = await (await api("/output?user=" + encodeURIComponent(b.dataset.u))).json();\n        showSections(b.dataset.u, d.sections || []);\n      });\n    });\n  } catch (e) {\n    render(card("SlowDNS", "Gagal memuat. Pastikan sudah login panel, lalu refresh."));\n  }\n}\nfunction ensureMenu() {\n  var nav = document.querySelector(".bottom-nav");\n  if (!nav || document.getElementById("navSlowdns")) return;\n  view = document.createElement("div");\n  view.id = "slowdns-view"; view.className = "view-section";\n  var anchor = document.getElementById("settings-view");\n  if (anchor && anchor.parentNode) anchor.parentNode.appendChild(view);\n  else return;\n  var btn = document.createElement("button");\n  btn.type = "button"; btn.className = "bottom-nav-item"; btn.id = "navSlowdns";\n  btn.innerHTML = \'<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle>\'\n    + \'<path d="M3 12h18M12 3c2.5 2.6 3.9 5.7 3.9 9S14.5 18.4 12 21c-2.5-2.6-3.9-5.7-3.9-9S9.5 5.6 12 3z"></path></svg>\'\n    + \'<span class="nav-label">SlowDNS</span>\';\n  btn.addEventListener("click", function () {\n    if (typeof switchTab === "function") switchTab(btn, "slowdns-view");\n    loadView();\n  });\n  nav.appendChild(btn);\n}\n// Output SlowDNS/DNSTT sekalian di modal Configuration Links panel.\nfunction currentUser() {\n  try { return xrayCurrentUser || ""; } catch (e) { return ""; }\n}\nfunction injectModal() {\n  document.querySelectorAll(".swal2-popup").forEach(function (popup) {\n    var title = popup.querySelector(".swal2-title");\n    if (!title || title.textContent.indexOf("Configuration Links") < 0) return;\n    if (popup.querySelector(".rz-slowdns-modal")) return;\n    var user = currentUser();\n    if (!user) return;\n    var box = document.createElement("div");\n    box.className = "rz-slowdns-modal";\n    box.innerHTML = \'<div style="margin-top:12px;color:var(--muted,#94a3b8);font-size:13px">Memuat SlowDNS/DNSTT...</div>\';\n    var container = popup.querySelector("[data-xray-config]") || popup.querySelector(".swal2-html-container");\n    if (!container) return;\n    container.appendChild(box);\n    api("/output?user=" + encodeURIComponent(user)).then(function (r) { return r.json(); })\n      .then(function (d) {\n        // Modal sudah menampilkan link WS; di sini SlowDNS/DNSTT saja.\n        var secs = (d.sections || []).filter(function (s) {\n          return /SlowDNS|HC|Surya|1FTunnel|DNSTT|MaxDNS|Catatan/.test(s[0]);\n        });\n        box.innerHTML = secs.map(sectionHtml).join("");\n        bindCopy(box);\n      })\n      .catch(function () { box.innerHTML = ""; });\n  });\n}\nvar obs = new MutationObserver(function () { ensureMenu(); injectModal(); });\nobs.observe(document.documentElement, { childList: true, subtree: true });\ndocument.addEventListener("DOMContentLoaded", function () { ensureMenu(); });\nensureMenu();\n})();\n'
 
 SESSIONS = {}
 class H(BaseHTTPRequestHandler):
@@ -561,10 +731,14 @@ class H(BaseHTTPRequestHandler):
         s = self.session()
         if not s: return self.send_json({"error":"login"}, 401)
         if path == "/slowdns/api/users":
-            return self.send_json(api_get(s, "/services/xray/users"))
+            data = api_get(s, "/services/xray/users")
+            data["users"] = [public_user(x)
+                             for x in merged_users(data.get("users"))]
+            return self.send_json(data)
         if path == "/slowdns/api/output":
             name = urllib.parse.parse_qs(u.query)["user"][0]
-            users = api_get(s, "/services/xray/users")["users"]
+            users = merged_users(
+                api_get(s, "/services/xray/users")["users"])
             usr = next((x for x in users if x["username"] == name), None)
             if not usr: return self.send_json({"error":"not found"}, 404)
             return self.send_json({"sections": links(usr) + slowdns(usr) + anti_bengong()})

@@ -1,0 +1,12 @@
+# TLS cert/key dibuat per VPS oleh install.sh — jangan pernah commit.
+# Private key yang ter-commit bersifat publik dan berbahaya untuk
+# server publik (pasangan bawaan upstream lama sudah dihapus dari
+# head; salinannya di histori Git tetap harus dianggap bocor).
+/cert.pem
+/key.pem
+*.pem
+.cert.pem.tmp.*
+.key.pem.tmp.*
+
+# Private key lain hasil generate per VPS (SlowDNS/DNSTT, dll).
+*.key
