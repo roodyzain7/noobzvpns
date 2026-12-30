@@ -498,6 +498,153 @@ class SetupSlowdnsMockTest(unittest.TestCase):
         self.assertEqual(cfg["max_ns"], "ns-max.panel.example.id")
         self.assertEqual(cfg["max_key"], "0" * 64)
 
+    def test_nameserver_custom_alias_mtu_route_dipertahankan(self):
+        unit = self.base / "systemd" / "slowdns-roodyzain.service"
+        unit.write_text(
+            "[Service]\nExecStart=/bin/true -udp :53 -mtu 800 "
+            "-hc-domain slow-custom.example.id -hc-forward 127.0.0.1:5301 "
+            "-xray-domain x1ft-custom.example.id "
+            "-xray-route /vless=127.0.0.1:10090,/ss-ws=127.0.0.1:10007 "
+            "-dnstt-domain dnstt-custom.example.id "
+            "-dnstt-forward 127.0.0.1:5353 "
+            "-dnstt-domain dnstt.panel.example.id "
+            "-dnstt-forward 127.0.0.1:5354 "
+            "-dnstt-domain alias-ekstra.example.id "
+            "-dnstt-forward 127.0.0.1:5356 "
+            "-max-domain max-custom.example.id "
+            "ns1ft-custom.example.id 127.0.0.1:2222\n")
+        n = self.setup.effective_names(
+            self.setup.names("panel.example.id"))
+        self.assertEqual(n["hc_ns"], "slow-custom.example.id")
+        self.assertEqual(n["ft_ns"], "x1ft-custom.example.id")
+        self.assertEqual(n["dnstt_ns"], "dnstt-custom.example.id")
+        self.assertEqual(n["dnstt_alias_ns"], "dnstt.panel.example.id")
+        self.assertEqual(n["max_ns"], "max-custom.example.id")
+        self.assertEqual(n["ns1ft"], "ns1ft-custom.example.id")
+        self.assertEqual(n["_mtu"], "800")
+        self.assertIn(("alias-ekstra.example.id", "127.0.0.1:5356"),
+                      n["_extra_dnstt_pairs"])
+        tags = [t["tag"] for t in self.setup.inbound_templates(n)]
+        self.assertIn("vless-dnstt-alias", tags)
+        self.assertNotIn("vmess-dnstt", tags)
+        self.assertNotIn("trojan-dnstt", tags)
+
+    def test_alias_standar_dan_sinkron_semua_inbound(self):
+        xray = self.base / "xray.json"
+        xray.write_text(json.dumps({"inbounds": [
+            {"tag": "vless-ws", "listen": "127.0.0.1", "port": 10001,
+             "protocol": "vless",
+             "settings": {"clients": [{"id": "uuid-baru",
+                                       "email": "baru"}],
+                          "decryption": "none"},
+             "streamSettings": {"network": "ws",
+                                "wsSettings": {"path": "/vless-ws"}}},
+            {"tag": "ss-ws", "listen": "127.0.0.1", "port": 10007,
+             "protocol": "shadowsocks",
+             "settings": {"clients": [{"email": "lama",
+                                       "password": "fixture-pass",
+                                       "method": "aes-128-gcm"}],
+                          "network": "tcp,udp"},
+             "streamSettings": {"network": "ws",
+                                "wsSettings": {"path": "/ss-ws"}}},
+            {"tag": "ss-grpc", "listen": "127.0.0.1", "port": 10008,
+             "protocol": "shadowsocks",
+             "settings": {"clients": [{"email": "baru-ss",
+                                       "password": "fixture-pass2",
+                                       "method": "aes-128-gcm"}],
+                          "network": "tcp,udp"},
+             "streamSettings": {"network": "grpc",
+                                "grpcSettings": {"serviceName": "ss-grpc"}}},
+        ]}))
+        xray.chmod(0o600)
+        n = self.setup.effective_names(
+            self.setup.names("panel.example.id"))
+        self.setup.setup_xray(n)
+        cfg = json.loads(xray.read_text())
+        by_tag = {ib["tag"]: ib for ib in cfg["inbounds"]}
+        self.assertEqual(by_tag["vless-dnstt"]["streamSettings"]
+                         ["dnsttSettings"]["domain"],
+                         "dnstt.panel.example.id")
+        self.assertEqual(by_tag["vless-dnstt-alias"]["port"], 5354)
+        self.assertEqual(by_tag["vless-dnstt-alias"]["streamSettings"]
+                         ["dnsttSettings"]["domain"],
+                         "dnstt-panel.example.id")
+        self.assertEqual(
+            [c["id"] for c in
+             by_tag["vless-dnstt-alias"]["settings"]["clients"]],
+            ["uuid-baru"])
+        # ss-ws existing port dipertahankan, client union tersinkron.
+        self.assertEqual(by_tag["ss-ws"]["port"], 10007)
+        self.assertEqual(
+            sorted(c["email"] for c in
+                   by_tag["ss-ws"]["settings"]["clients"]),
+            ["baru-ss", "lama"])
+        self.assertEqual(xray.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.setup.ss_ws_port(), 10007)
+
+    def test_kegagalan_keras_tercatat(self):
+        self.setup.FAILURES.clear()
+        # Paksa jalur .pub yatim.
+        keydir = self.base / "noobz" / "slowdns-keys"
+        keydir.mkdir(parents=True, exist_ok=True)
+        (keydir / "yatim.pub").write_text("pub\n")
+        self.setup.ensure_key(str(keydir / "yatim.key"))
+        self.assertTrue(self.setup.FAILURES)
+
+    def test_nginx_ss_ws_dan_konverter(self):
+        (self.base / "konverter.html").write_text("<html>ok</html>")
+        nginx = self.base / "nginx.conf"
+        nginx.write_text("server {\n    location / {\n"
+                         "        return 404;\n    }\n}\n")
+        self.setup.setup_konverter()
+        text = nginx.read_text()
+        self.assertIn("location /ss-ws", text)
+        self.assertIn("proxy_pass http://127.0.0.1:10004", text)
+        self.assertIn("location /konverter/", text)
+        # Idempoten.
+        self.setup.setup_konverter()
+        self.assertEqual(nginx.read_text().count("location /ss-ws"), 1)
+
+
+class ApplyHaproxyRoutingMockTest(unittest.TestCase):
+    def test_ss_ws_backend_dan_idempoten(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cfg = base / "haproxy.cfg"
+            cfg.write_text(
+                "frontend fe_443\n    mode tcp\n"
+                "    acl is_panel payload(0,100) -m reg "
+                "/(panel|slowdns)([/ ?]|$)\n"
+                "frontend dispatch\n    mode http\n"
+                "    use_backend be_node_panel if TRUE\n"
+                "backend be_node_panel\n    mode http\n"
+                "    server panel 127.0.0.1:3000\n")
+            xray = base / "xray.json"
+            xray.write_text(json.dumps({"inbounds": [{
+                "tag": "ss-ws", "port": 10007,
+                "protocol": "shadowsocks",
+                "streamSettings": {"wsSettings": {"path": "/ss-ws"}}}]}))
+            saved = dict(os.environ)
+            os.environ.update({
+                "RZ_HAPROXY_CFG": str(cfg),
+                "RZ_XRAY_CONFIG": str(xray),
+                "RZ_NO_SYSTEMCTL": "1",
+            })
+            try:
+                mod = load_module("apply_haproxy_mock",
+                                  "apply-haproxy-routing.py")
+                self.assertEqual(mod.main(), 0)
+                text = cfg.read_text()
+                self.assertIn("acl is_ss_ws path /ss-ws", text)
+                self.assertIn("backend be_ss_ws", text)
+                self.assertIn("127.0.0.1:10007", text)
+                self.assertIn("(panel|slowdns|konverter|ss-ws)", text)
+                self.assertEqual(mod.main(), 0)
+                self.assertEqual(cfg.read_text().count("\nbackend be_ss_ws"), 1)
+            finally:
+                os.environ.clear()
+                os.environ.update(saved)
+
 
 if __name__ == "__main__":
     unittest.main()

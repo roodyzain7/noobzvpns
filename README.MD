@@ -60,7 +60,7 @@ sertifikat domain. Detail:
 
 Core Xray yang dipasang installer + update otomatis adalah
 **xray.bin 26.11.9 dari pemilik DeemXray** (SHA-256
-`ac2dd379934834b8fd9c5d1bc72fe74db88d5f374db739affca4b82e8c7c5371`,
+`d88491a13c49aa8a9c661c7232bc90de017775684d0f32ef56822a9a5c02c778`,
 terbukti custom payload + DNSTT connect di HP pemilik di 182).
 Core custom 26.12.22 buatan sendiri (ee0450de...) yang sempat
 dibundel 30 Des 2026 di-rollback hari yang sama: core itu

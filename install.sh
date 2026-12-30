@@ -234,7 +234,12 @@ chmod 600 "$SYSTEMD/noobzvpns.service"
 
 echo "Finishing upgrade/install..."
 "$SYSTEMCTL" daemon-reload
+# enable saja tidak menyalakan service: reinstall berhenti di awal
+# (stop+disable+rm unit), jadi tanpa restart panel mati sesudah
+# "completed" sampai reboot/manual (audit 30 Des 2026).
 "$SYSTEMCTL" enable noobzvpns.service
+"$SYSTEMCTL" restart noobzvpns.service
+"$SYSTEMCTL" is-active --quiet noobzvpns.service || die "service noobzvpns tidak active sesudah install"
 
 echo "Upgrade/Install completed."
 

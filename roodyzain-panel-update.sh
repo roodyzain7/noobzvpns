@@ -364,15 +364,21 @@ sync_slowdns_binary() {
 apply_network_tuning || FAIL=1
 sync_slowdns_binary || FAIL=1
 
-# --- core Xray xray.bin 26.11.9 DeemXray (DNSTT+payload) dari master ---
+# --- core Xray xray.bin 26.11.9 DeemXray (DNSTT+payload) PIN SHA ---
+# Keputusan Saitama 30 Des 2026: script/binary SlowDNS boleh auto
+# dari master tiap 6 jam, CORE TIDAK — hanya SHA disetujui
+# d88491a1... (xray.bin 26.11.9, terbukti connect HP pemilik 182)
+# yang boleh dipasang timer. Master memuat core lain = gagal
+# keras + core lama dipertahankan; naik core hanya atas perintah
+# Saitama + tes HP custom payload, lalu pin ini diganti manual.
 # Rollback 30 Des 2026: core custom 26.12.22 ee0450de... merusak
-# custom payload DeemXray (bad MASK), bundel dikembalikan ke
-# xray.bin ac2dd379... yang terbukti connect di HP pemilik (182).
+# custom payload DeemXray (bad MASK).
 # Dikemas gzip+base64 terpotong 8 bagian di xray-core/; hanya diganti
 # bila SHA-256 di repo beda dari binary terpasang (idempoten, SHA sama =
 # tidak download, tidak restart). Rakitan diverifikasi SHA + dites ke
 # config Xray yang ada sebelum mengganti; binary lama di-backup dan
 # dikembalikan bila xray gagal bangun sesudah restart.
+XRAY_CORE_PIN_SHA="d88491a13c49aa8a9c661c7232bc90de017775684d0f32ef56822a9a5c02c778"
 sync_xray_core() {
   local dst="$BIN_DIR/xray" cfg="" want have ok=1 p
   curl -fsSL --max-time 60 -o "$TMP/xray.sha256" "$RAW/xray-core/xray.sha256" 2>/dev/null \
@@ -380,6 +386,10 @@ sync_xray_core() {
   want="$(awk '{print $1}' "$TMP/xray.sha256")"
   have="$(sha256sum "$dst" 2>/dev/null | awk '{print $1}')"
   [ -n "$want" ] || { log "ERROR: xray-core SHA repo kosong"; return 2; }
+  if [ "$want" != "$XRAY_CORE_PIN_SHA" ]; then
+    log "ERROR: xray-core master $want BUKAN pin disetujui $XRAY_CORE_PIN_SHA — core TIDAK diganti otomatis (naik core hanya atas perintah + tes HP payload). Core terpasang dipertahankan."
+    return 2
+  fi
   [ "$want" = "$have" ] && { log "xray-core: sudah sama dengan repo, lewati"; return 0; }
   : > "$TMP/xray.gz.b64"
   for p in 1 2 3 4 5 6 7 8; do

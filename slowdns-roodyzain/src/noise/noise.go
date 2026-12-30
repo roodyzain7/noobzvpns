@@ -8,13 +8,16 @@ package noise
 import (
 	"bufio"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/flynn/noise"
 	"golang.org/x/crypto/curve25519"
@@ -181,79 +184,163 @@ func NewClient(rwc io.ReadWriteCloser, serverPubkey []byte) (io.ReadWriteCloser,
 // unless SLOWDNS_APP_LOCK=1 restricts the server to the app.
 const appClientPubkeyHex = "848322c49d9bf2205c4a301889fba6ac5478956237a1c7a512fb906a8d834b0a"
 
+// appClientPubkeyV2Hex is the static public key the 1FTunnel
+// 0.7.26 client presents in its Noise_KK handshake ("kunci v2" /
+// XQ engine). Verified offline against a captured 0.7.26 first
+// handshake message (48 bytes, empty payload): KK with this key,
+// ChaChaPoly_BLAKE2s, prologue "dnstt 2020-04-13" authenticates;
+// KK v1 and NK do not. The v1 key above is kept so older app
+// versions still connect.
+const appClientPubkeyV2Hex = "d9aaae6f9c3e877e0ed3e7960ec212d625aa778cc20db07d1a89b9357edbc324"
+
 // NewServer wraps an io.ReadWriteCloser in a Noise protocol as a server, and
 // returns after completing the handshake. It returns a non-nil error if there
 // is an error during the handshake.
-//
-// The first handshake message is read once and tried against each
-// accepted mode in order: Noise_KK with the 1FTunnel app static key,
-// then (unless app lock is strict) plain Noise_NK.
 func NewServer(rwc io.ReadWriteCloser, serverPrivkey []byte) (io.ReadWriteCloser, error) {
-	// -> e, es (NK) or e, es, ss (KK)
+	return newServer(rwc, serverPrivkey, false)
+}
+
+// NewServerAcceptClientPayload is like NewServer but accepts a
+// non-empty payload in the client's first handshake message instead
+// of rejecting it. The HTTP Custom app sends an extra authentication
+// payload there; upstream dnstt (and NewServer) reject it, which
+// made HC sessions die in the handshake ("unexpected client
+// payload"). Only the payload length is logged, never its contents.
+// Experiment 18 Dec 2026: if the app then continues to streams, HC
+// works; if it drops after our reply, it wants an official server
+// identity in the server payload.
+func NewServerAcceptClientPayload(rwc io.ReadWriteCloser, serverPrivkey []byte) (io.ReadWriteCloser, error) {
+	return newServer(rwc, serverPrivkey, true)
+}
+
+// newServer implements NewServer. The first handshake message is
+// read once and tried against each accepted mode in order:
+// Noise_KK with the 1FTunnel 0.7.26 app key (kunci v2), KK with
+// the older app key, Noise_NK for standard dnstt clients (unless
+// SLOWDNS_APP_LOCK restricts the server to the app), and IK/XK
+// (client static transmitted in the handshake). All modes use
+// ChaChaPoly_BLAKE2s and the dnstt prologue. No plaintext-first-
+// message patterns: they cannot authenticate the first message,
+// and replying to one desynchronizes the stream and hangs the
+// session until timeout. Only the first message length, the
+// winning mode, payload lengths, and a hash of the peer static
+// key are logged, never payload contents.
+func newServer(rwc io.ReadWriteCloser, serverPrivkey []byte, acceptClientPayload bool) (io.ReadWriteCloser, error) {
+	if d, ok := rwc.(interface{ SetReadDeadline(time.Time) error }); ok {
+		d.SetReadDeadline(time.Now().Add(60 * time.Second))
+		defer d.SetReadDeadline(time.Time{})
+	}
+	// -> e, es (NK) or e, es, ss (KK) or e, es, s, ss (IK) ...
 	msg, err := readMessage(rwc)
 	if err != nil {
 		return nil, err
 	}
-
-	type mode struct {
-		pattern    noise.HandshakePattern
-		peerStatic []byte
+	log.Printf("noise: first handshake message %d bytes", len(msg))
+	if os.Getenv("SLOWDNS_DEBUG_HANDSHAKE") == "1" {
+		// Ephemeral public key + sealed payload; not secret. Lets
+		// us test further modes offline against this capture.
+		log.Printf("noise: first handshake message hex %x", msg)
 	}
+
 	appPubkey, err := hex.DecodeString(appClientPubkeyHex)
 	if err != nil {
 		return nil, err
 	}
-	modes := []mode{{noise.HandshakeKK, appPubkey}}
+	appPubkeyV2, err := hex.DecodeString(appClientPubkeyV2Hex)
+	if err != nil {
+		return nil, err
+	}
+	strict := false
 	switch strings.ToLower(os.Getenv("SLOWDNS_APP_LOCK")) {
 	case "1", "on", "yes", "true":
-		// strict: only the 1FTunnel client is accepted
-	default:
-		modes = append(modes, mode{noise.HandshakeNK, nil})
+		strict = true
 	}
 
-	var handshakeState *noise.HandshakeState
+	type mode struct {
+		name       string
+		pattern    noise.HandshakePattern
+		peerStatic []byte
+	}
+	modes := []mode{
+		{"kk-v2", noise.HandshakeKK, appPubkeyV2},
+		{"kk-v1", noise.HandshakeKK, appPubkey},
+	}
+	if !strict {
+		modes = append(modes, mode{"nk", noise.HandshakeNK, nil})
+	}
+	modes = append(modes,
+		mode{"ik", noise.HandshakeIK, nil},
+		mode{"xk", noise.HandshakeXK, nil},
+	)
+
 	var lastErr error
 	for _, m := range modes {
-		config := newConfig()
-		config.Pattern = m.pattern
-		config.Initiator = false
-		config.StaticKeypair = noise.DHKey{
-			Private: serverPrivkey,
-			Public:  PubkeyFromPrivkey(serverPrivkey),
+		config := noise.Config{
+			CipherSuite: cipherSuite,
+			Pattern:     m.pattern,
+			Prologue:    []byte("dnstt 2020-04-13"),
+			Initiator:   false,
+			StaticKeypair: noise.DHKey{
+				Private: serverPrivkey,
+				Public:  PubkeyFromPrivkey(serverPrivkey),
+			},
+			PeerStatic: m.peerStatic,
 		}
-		config.PeerStatic = m.peerStatic
 		hs, err := noise.NewHandshakeState(config)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		payload, _, _, err := hs.ReadMessage(nil, msg)
+		payload, recvCipher, sendCipher, err := hs.ReadMessage(nil, msg)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		if len(payload) != 0 {
-			lastErr = errors.New("unexpected client payload")
-			continue
+		if len(payload) != 0 && !acceptClientPayload {
+			return nil, errors.New("unexpected client payload")
 		}
-		handshakeState = hs
-		break
+		// First message authenticated (or plaintext pattern). Drive
+		// the rest of the handshake: write our message, and for
+		// three-message patterns read the client's last message.
+		for recvCipher == nil {
+			var out []byte
+			out, recvCipher, sendCipher, err = hs.WriteMessage(nil, nil)
+			if err != nil {
+				break
+			}
+			if err = writeMessage(rwc, out); err != nil {
+				break
+			}
+			if recvCipher != nil {
+				break
+			}
+			var in []byte
+			in, err = readMessage(rwc)
+			if err != nil {
+				break
+			}
+			var p []byte
+			p, recvCipher, sendCipher, err = hs.ReadMessage(nil, in)
+			if err == nil && len(p) != 0 && !acceptClientPayload {
+				err = errors.New("unexpected client payload")
+			}
+		}
+		if err != nil {
+			// We may already have written a reply; the stream is
+			// desynchronized for any other mode, so stop here.
+			log.Printf("noise: mode=%s first message ok, handshake then failed: %v", m.name, err)
+			return nil, err
+		}
+		peer := hs.PeerStatic()
+		peerHash := ""
+		if len(peer) != 0 {
+			sum := sha256.Sum256(peer)
+			peerHash = hex.EncodeToString(sum[:8])
+		}
+		log.Printf("noise: handshake ok mode=%s client payload %d bytes peer-static-sha256 %s", m.name, len(payload), peerHash)
+		return newSocket(rwc, recvCipher, sendCipher), nil
 	}
-	if handshakeState == nil {
-		return nil, lastErr
-	}
-
-	// <- e, ee (NK) or e, ee, se (KK)
-	msg, recvCipher, sendCipher, err := handshakeState.WriteMessage(nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	err = writeMessage(rwc, msg)
-	if err != nil {
-		return nil, err
-	}
-
-	return newSocket(rwc, recvCipher, sendCipher), nil
+	return nil, lastErr
 }
 
 // GeneratePrivkey generates a private key. The corresponding public key can be

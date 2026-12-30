@@ -216,3 +216,127 @@ func TestUnexpectedPayload(t *testing.T) {
 		}
 	}()
 }
+
+// TestAcceptClientPayload: HC-style client sends a payload in the
+// first handshake message; NewServerAcceptClientPayload must accept
+// it and complete the handshake, NewServer must still reject it
+// (covered by TestUnexpectedPayload).
+func TestAcceptClientPayload(t *testing.T) {
+	privkey, err := GeneratePrivkey()
+	if err != nil {
+		panic(err)
+	}
+	pubkey := PubkeyFromPrivkey(privkey)
+	c, s := net.Pipe()
+	defer c.Close()
+	defer s.Close()
+	go func() {
+		config := newConfig()
+		config.Initiator = true
+		config.PeerStatic = pubkey
+		hs, err := noise.NewHandshakeState(config)
+		if err != nil {
+			panic(err)
+		}
+		msg, _, _, err := hs.WriteMessage(nil, []byte("hc-auth-payload"))
+		if err != nil {
+			panic(err)
+		}
+		if err := writeMessage(c, msg); err != nil {
+			panic(err)
+		}
+		msg, err = readMessage(c)
+		if err != nil {
+			panic(err)
+		}
+		_, sendCipher, recvCipher, err := hs.ReadMessage(nil, msg)
+		if err != nil {
+			panic(err)
+		}
+		client := newSocket(c, recvCipher, sendCipher)
+		if _, err := client.Write([]byte("hello")); err != nil {
+			panic(err)
+		}
+	}()
+	server, err := NewServerAcceptClientPayload(s, privkey)
+	if err != nil {
+		t.Fatalf("NewServerAcceptClientPayload: %v", err)
+	}
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(server, buf); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if string(buf) != "hello" {
+		t.Errorf("got %q, expected %q", buf, "hello")
+	}
+}
+
+// TestIKXKClients: clients using IK (static transmitted in the
+// first message) or XK (three messages) must complete the
+// handshake against NewServerAcceptClientPayload and pass data.
+func TestIKXKClients(t *testing.T) {
+	for _, pattern := range []noise.HandshakePattern{noise.HandshakeIK, noise.HandshakeXK} {
+		privkey, err := GeneratePrivkey()
+		if err != nil {
+			panic(err)
+		}
+		pubkey := PubkeyFromPrivkey(privkey)
+		clientPriv, err := GeneratePrivkey()
+		if err != nil {
+			panic(err)
+		}
+		c, s := net.Pipe()
+		go func() {
+			defer c.Close()
+			config := newConfig()
+			config.Pattern = pattern
+			config.Initiator = true
+			config.PeerStatic = pubkey
+			config.StaticKeypair = noise.DHKey{Private: clientPriv, Public: PubkeyFromPrivkey(clientPriv)}
+			hs, err := noise.NewHandshakeState(config)
+			if err != nil {
+				panic(err)
+			}
+			msg, _, _, err := hs.WriteMessage(nil, []byte("xq-payload"))
+			if err != nil {
+				panic(err)
+			}
+			if err := writeMessage(c, msg); err != nil {
+				panic(err)
+			}
+			msg, err = readMessage(c)
+			if err != nil {
+				panic(err)
+			}
+			_, sendCipher, recvCipher, err := hs.ReadMessage(nil, msg)
+			if err != nil {
+				panic(err)
+			}
+			if sendCipher == nil {
+				msg, sendCipher, recvCipher, err = hs.WriteMessage(nil, nil)
+				if err != nil {
+					panic(err)
+				}
+				if err := writeMessage(c, msg); err != nil {
+					panic(err)
+				}
+			}
+			client := newSocket(c, recvCipher, sendCipher)
+			if _, err := client.Write([]byte("hello")); err != nil {
+				panic(err)
+			}
+		}()
+		server, err := NewServerAcceptClientPayload(s, privkey)
+		if err != nil {
+			t.Fatalf("%s: NewServerAcceptClientPayload: %v", pattern.Name, err)
+		}
+		buf := make([]byte, 5)
+		if _, err := io.ReadFull(server, buf); err != nil {
+			t.Fatalf("%s: read: %v", pattern.Name, err)
+		}
+		if string(buf) != "hello" {
+			t.Errorf("%s: got %q, expected %q", pattern.Name, buf, "hello")
+		}
+		s.Close()
+	}
+}

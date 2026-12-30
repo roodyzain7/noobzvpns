@@ -15,7 +15,7 @@ REPO = "roodyzain7/noobzvpns"
 def load_config(path=CONFIG_PATH):
     cfg = {"host": "", "dns": "", "hc_ns": "", "hc_key": "",
            "surya_ns": "", "surya_key": "", "ft_ns": "", "ft_key": "",
-           "dnstt_ns": "", "max_ns": "", "max_key": ""}
+           "dnstt_ns": "", "dnstt_alias_ns": "", "max_ns": "", "max_key": ""}
     try:
         with open(path) as f:
             data = json.load(f)
@@ -191,13 +191,23 @@ def discover_config(cfg):
 
     # DNSTT DeemXray adalah pasangan forward selain Surya. Di 109
     # domainnya slow-sg.*, bukan pola dnstt.<host>.
+    # Pasangan :5353 yang dipilih, bukan pasangan non-Surya pertama:
+    # alias DNSTT :5354 di urutan pertama tidak boleh mengosongkan
+    # output DNSTT padahal pasangan :5353 ada sesudahnya.
     dnstt_pair = next(((dm, fw) for dm, fw in dnstt_pairs
-                       if not fw.endswith(":5302") and not dm.startswith("surya.")),
+                       if fw.endswith(":5353") and not dm.startswith("surya.")),
                       ("", ""))
     # DNSTT hanya bila front benar-benar meneruskannya ke Xray
     # (5353); tebakan pola dnstt.<host> tanpa forward = NS palsu.
     cfg["dnstt_ns"] = dnstt_pair[0] if (front_ok
                                         and dnstt_pair[1].endswith(":5353")) else ""
+    # Alias standar DNSTT :5354 (dnstt.<domain> + dnstt-<domain>):
+    # hanya bila front benar-benar meneruskannya; output keduanya.
+    alias_pair = next(((dm, fw) for dm, fw in dnstt_pairs
+                       if fw.endswith(":5354")
+                       and dm != cfg["dnstt_ns"]
+                       and not dm.startswith("surya.")), ("", ""))
+    cfg["dnstt_alias_ns"] = alias_pair[0] if front_ok else ""
 
     # MaxDNS Shadowsocks: hanya bila rantai lengkap di unit front
     # yang benar-benar terpasang — flag -max-domain, max.pub
@@ -247,6 +257,7 @@ HC_NS, HC_KEY = CFG["hc_ns"], CFG["hc_key"]
 SURYA_NS, SURYA_KEY = CFG["surya_ns"], CFG["surya_key"]
 FT_NS, FT_KEY = CFG["ft_ns"], CFG["ft_key"]
 DNSTT_NS = CFG["dnstt_ns"]
+DNSTT_ALIAS_NS = CFG.get("dnstt_alias_ns", "")
 MAX_NS, MAX_KEY = CFG["max_ns"], CFG["max_key"]
 ROUTES = CFG.get("routes") or {}
 # DNSTT hanya VLESS yang ditampilkan: parser DeemXray menolak
@@ -574,13 +585,16 @@ def slowdns(u):
                     f"Link       : {link}"))
     # DNSTT DeemXray: protokolnya sendiri di dalam Xray, tanpa
     # public key; hanya VLESS, type CAA terbukti connect.
-    if "vless" in protocols and DNSTT_NS:
-        out.append(("DNSTT DeemXray",
-                    f"dnstt://{uuid}@{HOST}:53?protocol=vless&domain={DNSTT_NS}"
-                    f"&dns=1.1.1.1%3A53&qtype=CAA&transport=udp"
-                    f"&utls=none#{name}-DNSTT\n"
-                    f"Nameserver : {DNSTT_NS}\n"
-                    "Type       : CAA"))
+    if "vless" in protocols:
+        for label, ns in (("DNSTT DeemXray", DNSTT_NS),
+                          ("DNSTT DeemXray Alias", DNSTT_ALIAS_NS)):
+            if ns:
+                out.append((label,
+                            f"dnstt://{uuid}@{HOST}:53?protocol=vless&domain={ns}"
+                            f"&dns=1.1.1.1%3A53&qtype=CAA&transport=udp"
+                            f"&utls=none#{name}-DNSTT\n"
+                            f"Nameserver : {ns}\n"
+                            "Type       : CAA"))
     # MaxDNS Shadowsocks: hanya bila rantai MaxDNS lengkap
     # (MAX_NS/MAX_KEY dari discover_config: flag -max-domain +
     # max.pub 64 hex + upstream loopback 443) DAN method akun

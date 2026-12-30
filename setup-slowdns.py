@@ -32,7 +32,24 @@
 #      dipasang apply-haproxy-routing.py).
 # Record NS Cloudflare tetap manual; hanya NS yang benar-benar
 # aktif/terpasang yang dicetak di akhir.
-import argparse, copy, json, os, re, shlex, shutil, subprocess, sys, time
+# Nameserver/MTU/route/forward DNSTT custom di unit generik yang
+# sudah ada (mis. alias DNSTT 182) dipertahankan, tidak ditimpa
+# pola generik tiap timer jalan. DNSTT DeemXray hanya VLESS:
+# inbound/forward/NS vmess-dnstt+trojan-dnstt tidak dibuat lagi
+# (inbound lama yang sudah ada tidak dihapus otomatis).
+# Kegagalan keras (validasi Xray, kunci 1FTunnel/MaxDNS, sslh,
+# restart front, ss-ws bentrok port, nginx -t) membuat exit 1 —
+# dulu selalu exit 0 sehingga timer/installer menganggap lengkap.
+# Belum Start Installation (config Xray/nginx belum ada) dan
+# HC/Surya loopback belum terpasang BUKAN kegagalan keras.
+import argparse, copy, json, os, re, shlex, shutil, stat, subprocess, sys, time
+
+FAILURES = []
+
+def fail(msg):
+    if msg not in FAILURES:
+        FAILURES.append(msg)
+    log("GAGAL:", msg)
 
 def env(name, default):
     return os.environ.get(name, default)
@@ -58,6 +75,11 @@ def names(host):
         "ft_ns": "x1ft-%s.%s" % (first, rest) if rest else "x1ft-" + host,
         "ns1ft": "ns1ft-%s.%s" % (first, rest) if rest else "ns1ft-" + host,
         "dnstt_ns": "dnstt." + host,
+        # Alias standar DNSTT (keputusan 30 Des 2026): pasangan
+        # dnstt.<domain> + dnstt-<domain>, inbound alias 5354
+        # menggantikan vmess-dnstt generik yang mati.
+        "dnstt_alias_ns": ("dnstt-%s.%s" % (first, rest)
+                           if rest else "dnstt-" + host),
         "dnstt_vmess_ns": "dnstt-vmess." + host,
         "dnstt_trojan_ns": "dnstt-trojan." + host,
         "surya_ns": "surya." + host,
@@ -151,6 +173,15 @@ def write_if_changed(path, content):
         f.write(content)
         f.flush()
         os.fsync(f.fileno())
+    # Pertahankan mode/pemilik file lama (tmp baru default umask
+    # 644; config berisi kredensial tidak boleh melonggar diam-diam).
+    if bak:
+        st = os.stat(bak)
+        os.chmod(tmp, stat.S_IMODE(st.st_mode))
+        try:
+            os.chown(tmp, st.st_uid, st.st_gid)
+        except OSError:
+            pass
     os.replace(tmp, path)
     if bak:
         log("backup", bak)
@@ -213,9 +244,87 @@ def custom_output_config(n, dns_ip, old):
                    or _read_text("/etc/slowdns-xq-test/key.pub")
                    or old.get("ft_key", "")),
         "dnstt_ns": dnstt_pair[0],
+        "dnstt_alias_ns": next(
+            (dm for dm, fw in pairs
+             if fw.endswith(":5354") and dm != dnstt_pair[0]), ""),
         "max_ns": _flag(front, "-max-domain") if max_ok else "",
         "max_key": max_key if max_ok else "",
     }
+
+def read_output_cfg():
+    try:
+        return json.load(open(os.path.join(NOOBZ_DIR, "slowdns-output.json")))
+    except Exception:
+        return {}
+
+def effective_names(n):
+    """Nameserver efektif: unit generik yang sudah ada menang dari
+    pola generik, lalu config output lama (host sama). Tanpa ini
+    timer 6 jam menimpa nameserver custom/alias DNSTT/MTU/route
+    kembali ke generik. Domain panel diganti = pola generik baru
+    (config lama host beda tidak dipakai; unit lama tetap menang
+    karena itu yang benar-benar jalan sampai diganti manual)."""
+    eff = dict(n)
+    old = read_output_cfg()
+    same_host = old.get("host") == n["host"]
+    tokens = _exec_tokens(_read_text(
+        os.path.join(SYSTEMD_DIR, "slowdns-roodyzain.service")))
+    pairs = _flag_pairs(tokens, "-dnstt-domain", "-dnstt-forward")
+    def pair_domain(port):
+        return next((dm for dm, fw in pairs
+                     if fw.endswith(":" + str(port))), "")
+    def pick(unit_val, old_key, generic):
+        if unit_val:
+            return unit_val
+        if same_host and old.get(old_key):
+            return old[old_key]
+        return generic
+    eff["hc_ns"] = pick(_flag(tokens, "-hc-domain"), "hc_ns", n["hc_ns"])
+    eff["surya_ns"] = pick(pair_domain(5302), "surya_ns", n["surya_ns"])
+    eff["ft_ns"] = pick(_flag(tokens, "-xray-domain"), "ft_ns", n["ft_ns"])
+    eff["dnstt_ns"] = pick(pair_domain(5353), "dnstt_ns", n["dnstt_ns"])
+    eff["dnstt_alias_ns"] = pick(pair_domain(5354), "dnstt_alias_ns",
+                                 n["dnstt_alias_ns"])
+    if eff["dnstt_alias_ns"] == eff["dnstt_ns"]:
+        # Main sudah bentuk alias: aliasnya bentuk satunya.
+        eff["dnstt_alias_ns"] = (n["dnstt_ns"]
+                                 if eff["dnstt_ns"] != n["dnstt_ns"]
+                                 else n["dnstt_alias_ns"])
+    eff["max_ns"] = pick(_flag(tokens, "-max-domain"), "max_ns", n["max_ns"])
+    if len(tokens) >= 2 and tokens[-1] == "127.0.0.1:2222" \
+            and "." in tokens[-2]:
+        eff["ns1ft"] = tokens[-2]
+    # Forward DNSTT ekstra (alias, mis. 182 :5354 domain custom)
+    # dipertahankan; pasangan generik vmess/trojan mati dibuang.
+    eff["_extra_dnstt_pairs"] = [
+        (dm, fw) for dm, fw in pairs
+        if not fw.endswith(":5353") and not fw.endswith(":5302")
+        and not (fw.endswith(":5354") and dm == eff["dnstt_alias_ns"])
+        and dm not in (n["dnstt_vmess_ns"], n["dnstt_trojan_ns"])]
+    mtu = _flag(tokens, "-mtu")
+    eff["_mtu"] = mtu if mtu.isdigit() and 100 <= int(mtu) <= 4096 else "1232"
+    eff["_xray_route"] = _flag(tokens, "-xray-route") or (
+        "/vless=127.0.0.1:10090,/vmess=127.0.0.1:10091,"
+        "/trojan=127.0.0.1:10092,/ss-ws=127.0.0.1:10004")
+    return eff
+
+def ss_ws_port():
+    """Port inbound ss-ws yang benar-benar ada di config Xray
+    (existing manual bisa bukan 10004); default 10004."""
+    try:
+        cfg = json.load(open(XRAY_CONFIG))
+    except Exception:
+        return 10004
+    for ib in cfg.get("inbounds") or []:
+        if not isinstance(ib, dict) or ib.get("protocol") != "shadowsocks":
+            continue
+        ws_path = ((ib.get("streamSettings") or {})
+                   .get("wsSettings") or {}).get("path", "")
+        if ib.get("tag") == "ss-ws" or ws_path == "/ss-ws":
+            port = ib.get("port")
+            if isinstance(port, int) and 1 <= port <= 65535:
+                return port
+    return 10004
 
 # ---------- 1. inbound Xray ----------
 def inbound_templates(n):
@@ -255,21 +364,21 @@ def inbound_templates(n):
                     "streamSettings": {"network": "websocket",
                                        "wsSettings": {"path": path}},
                     "sniffing": copy.deepcopy(sniff)})
-    for proto, tag, port, dom in (
-            ("vless", "vless-dnstt", 5353, n["dnstt_ns"]),
-            ("vmess", "vmess-dnstt", 5354, n["dnstt_vmess_ns"]),
-            ("trojan", "trojan-dnstt", 5355, n["dnstt_trojan_ns"])):
-        settings = {"clients": []}
-        if proto == "vless":
-            settings["decryption"] = "none"
-        ib = {"tag": tag, "listen": "127.0.0.1", "port": port,
-              "protocol": proto, "settings": settings,
-              "streamSettings": {"network": "dnstt",
-                                 "dnsttSettings": {"domain": dom,
-                                                   "transport": "udp"}}}
-        if proto == "vless":
-            ib["sniffing"] = copy.deepcopy(sniff)
-        out.append(ib)
+    # DNSTT DeemXray hanya VLESS. vmess/trojan-dnstt (5354/5355)
+    # dulu ikut dibuat + di-forward + NS-nya dicetak padahal mati;
+    # inbound lama yang sudah ada tidak dihapus di sini.
+    for tag, port, dom in (("vless-dnstt", 5353, n["dnstt_ns"]),
+                           ("vless-dnstt-alias", 5354,
+                            n.get("dnstt_alias_ns", ""))):
+        if not dom:
+            continue
+        out.append({"tag": tag, "listen": "127.0.0.1", "port": port,
+                    "protocol": "vless",
+                    "settings": {"clients": [], "decryption": "none"},
+                    "streamSettings": {"network": "dnstt",
+                                       "dnsttSettings": {"domain": dom,
+                                                         "transport": "udp"}},
+                    "sniffing": copy.deepcopy(sniff)})
     return out
 
 def collect_clients(inbounds):
@@ -310,16 +419,32 @@ def has_ss_ws(inbounds):
             return True
     return False
 
-def setup_xray(n):
+def setup_xray(n, sync_only=False):
     if not os.path.exists(XRAY_CONFIG):
         log("config Xray belum ada (Start Installation belum jalan), lewati inbound")
         return
     cfg = json.load(open(XRAY_CONFIG))
     inbounds = cfg.get("inbounds") or []
     clients = collect_clients(inbounds)
-    templates = {t["tag"]: t for t in inbound_templates(n)}
+    templates = {} if sync_only else {t["tag"]: t for t in inbound_templates(n)}
     changed = False
     seen = set()
+    # Sinkron akun ke SEMUA inbound se-protokol (standar WS/gRPC/
+    # HTTPUpgrade/XHTTP + SlowDNS + DNSTT main/alias + ss-ws):
+    # akun baru di satu inbound tidak boleh hilang di inbound lain
+    # (109 inbound standar, alias DNSTT). Hanya field clients;
+    # port/path/domain custom tidak disentuh. Di jalur sync_only
+    # (front custom 109) template generik tidak dipasang.
+    for ib in inbounds:
+        if not isinstance(ib, dict):
+            continue
+        proto = ib.get("protocol")
+        settings = ib.get("settings") or {}
+        if proto in clients and isinstance(settings.get("clients"), list) \
+                and settings.get("clients") != clients[proto]:
+            settings["clients"] = copy.deepcopy(clients[proto])
+            ib["settings"] = settings
+            changed = True
     for ib in inbounds:
         tag = ib.get("tag")
         if tag not in templates:
@@ -355,16 +480,33 @@ def setup_xray(n):
     # ss-ws, padahal route front /ss-ws + MaxDNS membutuhkannya.
     # Tambah HANYA bila belum ada inbound SS WS /ss-ws sama
     # sekali; ss-ws existing (mis. manual port 10007 di 109)
-    # tidak pernah ditulis ulang port/client-nya.
+    # port-nya dipertahankan, client-nya DISINKRON (union akun SS
+    # yang ada — dulu akun SS baru tidak pernah masuk ss-ws
+    # existing, MaxDNS/WS-nya ditolak padahal output tampil).
     if not has_ss_ws(inbounds):
         if any(isinstance(ib, dict) and ib.get("port") == 10004
                for ib in inbounds):
-            log("PERINGATAN: port 10004 sudah dipakai inbound lain,"
-                " ss-ws tidak ditambahkan (MaxDNS belum lengkap)")
+            fail("port 10004 sudah dipakai inbound lain, ss-ws tidak"
+                 " ditambahkan (MaxDNS belum lengkap)")
         else:
             inbounds.append(ss_ws_inbound(clients.get("shadowsocks", [])))
             changed = True
             log("inbound ss-ws ditambahkan")
+    else:
+        for ib in inbounds:
+            if not isinstance(ib, dict) or ib.get("protocol") != "shadowsocks":
+                continue
+            ws_path = ((ib.get("streamSettings") or {})
+                       .get("wsSettings") or {}).get("path", "")
+            if ib.get("tag") != "ss-ws" and ws_path != "/ss-ws":
+                continue
+            settings = ib.setdefault("settings", {})
+            if settings.get("clients") != clients.get("shadowsocks", []):
+                settings["clients"] = copy.deepcopy(
+                    clients.get("shadowsocks", []))
+                changed = True
+                log("client ss-ws existing disinkron, port",
+                    ib.get("port"), "dipertahankan")
     if not changed:
         log("inbound Xray SlowDNS sudah lengkap, tidak berubah")
         return
@@ -387,13 +529,25 @@ def setup_xray(n):
             last = (r.stdout + r.stderr).strip()[-500:]
         if not ok:
             os.unlink(tmp)
-            log("validasi xray gagal, config lama dipertahankan:", last)
+            fail("validasi xray gagal, config lama dipertahankan: " + last)
             return
     bak = XRAY_CONFIG + ".bak-slowdns-" + time.strftime("%Y%m%d-%H%M%S")
     shutil.copy2(XRAY_CONFIG, bak)
+    # Mode/pemilik config lama dipertahankan (tmp default 644;
+    # config berisi UUID/password semua akun).
+    st = os.stat(bak)
+    os.chmod(tmp, stat.S_IMODE(st.st_mode))
+    try:
+        os.chown(tmp, st.st_uid, st.st_gid)
+    except OSError:
+        pass
     os.replace(tmp, XRAY_CONFIG)
     log("config Xray diperbarui, backup", bak)
-    systemctl("restart", "xray.service")
+    if not systemctl("restart", "xray.service"):
+        fail("restart xray.service gagal sesudah config diperbarui")
+    elif not os.environ.get("RZ_NO_SYSTEMCTL") and not systemctl(
+            "is-active", "--quiet", "xray.service"):
+        fail("xray.service tidak active sesudah restart")
 
 # ---------- 2-4. kunci, config output, unit ----------
 def ensure_key(path):
@@ -408,16 +562,15 @@ def ensure_key(path):
     if os.path.exists(path) and os.path.exists(pub):
         return open(pub).read().strip()
     if os.path.exists(path):
-        log("PERINGATAN: kunci", path, "sudah ada tanpa .pub, tidak ditimpa;"
-            " pasang .pub pasangannya manual")
+        fail("kunci %s sudah ada tanpa .pub, tidak ditimpa;"
+             " pasang .pub pasangannya manual" % path)
         return ""
     if os.path.exists(pub):
-        log("PERINGATAN:", pub, "sudah ada tanpa kunci privatnya (.pub yatim),"
-            " tidak ditimpa; pubkey lama dipertahankan, pasang kunci"
-            " privat pasangannya manual")
+        fail("%s sudah ada tanpa kunci privatnya (.pub yatim),"
+             " tidak ditimpa; pasang kunci privat pasangannya manual" % pub)
         return ""
     if not os.path.exists(SLOWDNS_BIN):
-        log("binary slowdns-roodyzain belum ada, kunci", path, "dilewati")
+        fail("binary slowdns-roodyzain belum ada, kunci %s belum dibuat" % path)
         return ""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     # Buat ke file sementara dulu, pindahkan hanya bila tujuan
@@ -431,7 +584,7 @@ def ensure_key(path):
                         "-pubkey-file", tmp_pub],
                        capture_output=True, text=True, timeout=60)
     if r.returncode != 0 or not os.path.exists(tmp_pub) or not os.path.exists(tmp_key):
-        log("buat kunci", path, "gagal:", (r.stdout + r.stderr).strip()[-300:])
+        fail("buat kunci %s gagal: %s" % (path, (r.stdout + r.stderr).strip()[-300:]))
         for tmp in (tmp_key, tmp_pub):
             if os.path.exists(tmp):
                 os.unlink(tmp)
@@ -615,10 +768,12 @@ def setup_slowdns_service(n, dns_ip):
             log("slowdns-output.json sudah sesuai unit custom", custom_unit)
         log("front SlowDNS custom", custom_unit,
             "dipertahankan; unit/inbound generik tidak ditulis")
-        fix_sslh()
-        if tuning_changed:
-            restart_fronts()
-        systemctl("restart", "slowdns-output.service")
+        if not fix_sslh():
+            fail("sslh belum beres (lihat peringatan di atas)")
+        if tuning_changed and not restart_fronts():
+            fail("front SlowDNS custom gagal restart/active")
+        if not systemctl("restart", "slowdns-output.service"):
+            fail("restart slowdns-output.service gagal")
         return
     keydir = os.path.join(NOOBZ_DIR, "slowdns-keys")
     ft_key = ensure_key(os.path.join(keydir, "x1ft.key"))
@@ -651,8 +806,8 @@ def setup_slowdns_service(n, dns_ip):
     # rusak tidak boleh membuat flag/output MaxDNS palsu.
     max_ok = bool(re.fullmatch(r"[0-9a-fA-F]{64}", max_key or ""))
     if not max_ok:
-        log("PERINGATAN: kunci MaxDNS belum lengkap/bukan 64 hex,"
-            " flag/output/NS MaxDNS tidak dipasang")
+        fail("kunci MaxDNS belum lengkap/bukan 64 hex,"
+             " flag/output/NS MaxDNS tidak dipasang")
         max_key = ""
     cfg = {"host": n["host"],
            "dns": dns_ip or old.get("dns", ""),
@@ -661,6 +816,7 @@ def setup_slowdns_service(n, dns_ip):
            "surya_key": surya_key,
            "ft_ns": n["ft_ns"], "ft_key": ft_key or old.get("ft_key", ""),
            "dnstt_ns": n["dnstt_ns"],
+           "dnstt_alias_ns": n.get("dnstt_alias_ns", ""),
            "max_ns": n["max_ns"] if max_ok else "",
            "max_key": max_key}
     if write_if_changed(cfg_path, json.dumps(cfg, indent=2) + "\n"):
@@ -672,9 +828,10 @@ def setup_slowdns_service(n, dns_ip):
     else:
         log("slowdns-output.json sudah sesuai domain", n["host"])
     if not ft_key:
-        log("PERINGATAN: kunci 1FTunnel belum lengkap, unit generik"
-            " tidak ditulis/direstart (perbaiki pasangan kunci dulu)")
-        fix_sslh()
+        fail("kunci 1FTunnel belum lengkap, unit generik tidak"
+             " ditulis/direstart (perbaiki pasangan kunci dulu)")
+        if not fix_sslh():
+            fail("sslh belum beres (lihat peringatan di atas)")
         systemctl("restart", "slowdns-output.service")
         return
     hc_args = ("-hc-domain %s -hc-forward 127.0.0.1:5301 " % n["hc_ns"]
@@ -684,6 +841,13 @@ def setup_slowdns_service(n, dns_ip):
     max_args = ("-max-domain %s -max-privkey-file %s/max.key "
                 "-max-upstream 127.0.0.1:443 " % (n["max_ns"], keydir)
                 if max_key else "")
+    # Route /ss-ws mengikuti port ss-ws yang benar-benar ada
+    # (existing manual bisa 10007, bukan hardcode 10004).
+    route_parts = [part for part in n.get("_xray_route", "").split(",")
+                   if part and not part.startswith("/ss-ws=")]
+    route_parts.append("/ss-ws=127.0.0.1:%d" % ss_ws_port())
+    extra_args = "".join("-dnstt-domain %s -dnstt-forward %s " % pair
+                         for pair in n.get("_extra_dnstt_pairs", []))
     unit = """[Unit]
 Description=SlowDNS ROODYZAIN (1FTunnel + DNSTT DeemXray%s, UDP 53)
 After=network-online.target xray.service sslh.service
@@ -691,7 +855,7 @@ Wants=network-online.target
 
 [Service]
 TimeoutStopSec=15
-ExecStart=%s -udp :53 -mtu 1232 -privkey-file %s/x1ft.key %s-xray-domain %s -xray-privkey-file %s/x1ft.key -xray-route /vless=127.0.0.1:10090,/vmess=127.0.0.1:10091,/trojan=127.0.0.1:10092,/ss-ws=127.0.0.1:10004 -dnstt-domain %s -dnstt-forward 127.0.0.1:5353 -dnstt-domain %s -dnstt-forward 127.0.0.1:5354 -dnstt-domain %s -dnstt-forward 127.0.0.1:5355 %s%s%s 127.0.0.1:2222
+ExecStart=%s -udp :53 -mtu %s -privkey-file %s/x1ft.key %s-xray-domain %s -xray-privkey-file %s/x1ft.key -xray-route %s -dnstt-domain %s -dnstt-forward 127.0.0.1:5353 -dnstt-domain %s -dnstt-forward 127.0.0.1:5354 %s%s%s%s 127.0.0.1:2222
 Restart=on-failure
 RestartSec=5s
 LimitNOFILE=1048576
@@ -699,8 +863,9 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 """ % ((" + HC/Surya loopback" if (hc_ok or surya_ok) else ""),
-       SLOWDNS_BIN, keydir, hc_args, n["ft_ns"], keydir,
-       n["dnstt_ns"], n["dnstt_vmess_ns"], n["dnstt_trojan_ns"],
+       SLOWDNS_BIN, n.get("_mtu", "1232"), keydir, hc_args, n["ft_ns"],
+       keydir, ",".join(route_parts), n["dnstt_ns"],
+       n.get("dnstt_alias_ns", ""), extra_args,
        surya_args, max_args, n["ns1ft"])
     unit_path = os.path.join(SYSTEMD_DIR, "slowdns-roodyzain.service")
     unit_changed = write_if_changed(unit_path, unit)
@@ -709,12 +874,18 @@ WantedBy=multi-user.target
             n["host"], "(kunci tidak ditimpa)")
     else:
         log("unit slowdns-roodyzain.service sudah sesuai domain", n["host"])
-    fix_sslh()
+    if not fix_sslh():
+        fail("sslh belum beres (lihat peringatan di atas)")
     systemctl("daemon-reload")
-    systemctl("enable", "--now", "slowdns-roodyzain.service")
-    if unit_changed or tuning_changed:
-        restart_fronts()
-    systemctl("restart", "slowdns-output.service")
+    if not systemctl("enable", "--now", "slowdns-roodyzain.service"):
+        fail("enable/start slowdns-roodyzain.service gagal")
+    if (unit_changed or tuning_changed) and not restart_fronts():
+        fail("front SlowDNS gagal restart/active sesudah unit berubah")
+    elif not os.environ.get("RZ_NO_SYSTEMCTL") and not systemctl(
+            "is-active", "--quiet", "slowdns-roodyzain.service"):
+        fail("slowdns-roodyzain.service tidak active")
+    if not systemctl("restart", "slowdns-output.service"):
+        fail("restart slowdns-output.service gagal")
 
 # ---------- 5. konverter ----------
 def setup_konverter():
@@ -730,9 +901,31 @@ def setup_konverter():
         else:
             log("konverter sudah versi sama")
     else:
-        log("file konverter", KONVERTER_SRC, "belum ada, lewati")
+        # Update/installer menyinkron konverter.html sebelum setup;
+        # tidak ada = belum lengkap, bukan sukses diam-diam.
+        fail("file konverter %s belum ada" % KONVERTER_SRC)
     if os.path.exists(NGINX_CONF):
         s = open(NGINX_CONF).read()
+        orig = s
+        # /ss-ws: template panel fresh tidak menjamin location ini,
+        # padahal MaxDNS upstream 443 + SS WS TLS membutuhkannya.
+        # Tambah bila absen; port proxy samakan ss-ws yang ada.
+        ss_block = ("    location /ss-ws {\n"
+                    "        proxy_pass http://127.0.0.1:%d;\n"
+                    "        proxy_http_version 1.1;\n"
+                    "        proxy_set_header Upgrade $http_upgrade;\n"
+                    "        proxy_set_header Connection \"upgrade\";\n"
+                    "        proxy_set_header Host $host;\n"
+                    "    }\n\n" % ss_ws_port())
+        if "location /ss-ws" in s:
+            s = re.sub(r"(location /ss-ws\s*\{[^}]*?proxy_pass\s+"
+                       r"http://127\.0\.0\.1:)\d+",
+                       r"\g<1>%d" % ss_ws_port(), s, count=1)
+        else:
+            s = s.replace("    location / {", ss_block + "    location / {", 1) \
+                if "    location / {" in s else s
+            if "location /ss-ws" not in s and "server {" in s:
+                s = s.replace("server {", "server {\n" + ss_block, 1)
         if "location /konverter/" not in s:
             block = ("    location /konverter/ {\n"
                      "        alias %s/;\n"
@@ -742,33 +935,35 @@ def setup_konverter():
                 s = s.replace("    location / {", block + "    location / {", 1)
             elif "server {" in s:
                 s = s.replace("server {", "server {\n" + block, 1)
-            else:
-                log("struktur nginx tidak dikenal, location konverter dilewati")
+        if "location /konverter/" not in s or "location /ss-ws" not in s:
+            fail("struktur nginx tidak dikenal, location konverter/ss-ws"
+                 " tidak ditambahkan")
+            return
+        if s == orig:
+            log("location /konverter/ + /ss-ws nginx sudah ada")
+            return
+        bak = NGINX_CONF + ".bak-konverter-" + time.strftime("%Y%m%d-%H%M%S")
+        shutil.copy2(NGINX_CONF, bak)
+        tmp = NGINX_CONF + ".rz-new"
+        open(tmp, "w").write(s)
+        st = os.stat(bak)
+        os.chmod(tmp, stat.S_IMODE(st.st_mode))
+        nginx = shutil.which("nginx")
+        if nginx and not os.environ.get("RZ_NO_SYSTEMCTL"):
+            os.replace(tmp, NGINX_CONF)
+            r = subprocess.run([nginx, "-t"], capture_output=True,
+                               text=True, timeout=60)
+            if r.returncode != 0:
+                shutil.copy2(bak, NGINX_CONF)
+                fail("nginx -t gagal, config lama dikembalikan: "
+                     + (r.stdout + r.stderr).strip()[-300:])
                 return
-            bak = NGINX_CONF + ".bak-konverter-" + time.strftime("%Y%m%d-%H%M%S")
-            shutil.copy2(NGINX_CONF, bak)
-            tmp = NGINX_CONF + ".rz-new"
-            open(tmp, "w").write(s)
-            nginx = shutil.which("nginx")
-            if nginx and not os.environ.get("RZ_NO_SYSTEMCTL"):
-                r = subprocess.run([nginx, "-t"], capture_output=True,
-                                   text=True, timeout=60)
-                # nginx -t membaca config utama; uji sesudah pasang,
-                # rollback bila gagal.
-                os.replace(tmp, NGINX_CONF)
-                r = subprocess.run([nginx, "-t"], capture_output=True,
-                                   text=True, timeout=60)
-                if r.returncode != 0:
-                    shutil.copy2(bak, NGINX_CONF)
-                    log("nginx -t gagal, config lama dikembalikan:",
-                        (r.stdout + r.stderr).strip()[-300:])
-                    return
-            else:
-                os.replace(tmp, NGINX_CONF)
-            log("location /konverter/ ditambahkan ke nginx, backup", bak)
-            systemctl("reload", "nginx.service")
         else:
-            log("location /konverter/ nginx sudah ada")
+            os.replace(tmp, NGINX_CONF)
+        log("location /konverter/ + /ss-ws nginx dipasang/dibetulkan,"
+            " backup", bak)
+        if not systemctl("reload", "nginx.service"):
+            fail("reload nginx.service gagal sesudah location konverter/ss-ws")
     else:
         log("config nginx belum ada (Start Installation belum jalan), lewati konverter nginx")
 
@@ -781,10 +976,12 @@ def main():
     if not host or "." not in host:
         print("domain tidak valid:", a.domain)
         return 1
-    n = names(host)
+    n = effective_names(names(host))
     custom_unit, _front = custom_front()
     if custom_unit:
-        log("inbound Xray custom dipertahankan; setup generik dilewati")
+        log("inbound Xray custom dipertahankan; hanya sinkron client"
+            " semua inbound (tanpa template generik/migrasi panel)")
+        setup_xray(n, sync_only=True)
     else:
         setup_xray(n)
     setup_slowdns_service(n, a.dns.strip())
@@ -800,20 +997,30 @@ def main():
     if custom_unit:
         _unit, front = custom_front()
         ns_list = [cfg.get(k, "") for k in
-                   ("hc_ns", "surya_ns", "ft_ns", "dnstt_ns", "max_ns")]
+                   ("hc_ns", "surya_ns", "ft_ns", "dnstt_ns",
+                    "dnstt_alias_ns", "max_ns")]
         # Nameserver positional front custom (token sebelum upstream).
         if len(front) >= 2 and "." in front[-2]:
             ns_list.append(front[-2])
     else:
+        # DNSTT hanya VLESS: NS vmess/trojan-dnstt mati tidak
+        # dicetak lagi. Alias DNSTT ekstra yang dipertahankan ikut.
         ns_list = [cfg.get("hc_ns", ""), cfg.get("surya_ns", ""),
                    n["ft_ns"], n["ns1ft"], n["dnstt_ns"],
-                   n["dnstt_vmess_ns"], n["dnstt_trojan_ns"],
-                   cfg.get("max_ns", "")]
+                   cfg.get("dnstt_alias_ns", ""), cfg.get("max_ns", "")]
+        ns_list += [dm for dm, _fw in n.get("_extra_dnstt_pairs", [])]
         if not cfg.get("ft_key"):
             ns_list = [cfg.get("hc_ns", ""), cfg.get("surya_ns", "")]
     for ns in dict.fromkeys(ns for ns in ns_list if ns):
         print("  NS  %s  ->  %s" % (ns, host))
     print("A record %s -> IP VPS ini juga harus ada (abu-abu)." % host)
+    if FAILURES:
+        print("")
+        print("RINGKASAN: setup-slowdns BELUM LENGKAP (%d gagal):"
+              % len(FAILURES))
+        for msg in FAILURES:
+            print("  -", msg)
+        return 1
     return 0
 
 if __name__ == "__main__":
