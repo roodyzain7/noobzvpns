@@ -364,7 +364,10 @@ sync_slowdns_binary() {
 apply_network_tuning || FAIL=1
 sync_slowdns_binary || FAIL=1
 
-# --- core Xray custom 26.12.22 (transport dnstt DeemXray) dari master ---
+# --- core Xray xray.bin 26.11.9 DeemXray (DNSTT+payload) dari master ---
+# Rollback 30 Des 2026: core custom 26.12.22 ee0450de... merusak
+# custom payload DeemXray (bad MASK), bundel dikembalikan ke
+# xray.bin ac2dd379... yang terbukti connect di HP pemilik (182).
 # Dikemas gzip+base64 terpotong 8 bagian di xray-core/; hanya diganti
 # bila SHA-256 di repo beda dari binary terpasang (idempoten, SHA sama =
 # tidak download, tidak restart). Rakitan diverifikasi SHA + dites ke

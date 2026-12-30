@@ -59,11 +59,13 @@ sertifikat domain. Detail:
 [slowdns-roodyzain/README.md](slowdns-roodyzain/README.md).
 
 Core Xray yang dipasang installer + update otomatis adalah
-**Xray custom 26.12.22** buatan sendiri (source resmi 26.12.22 +
-transport dnstt kompatibel DeemXray, SHA-256
-`ee0450dee0d657fca311852fd967b1830e6cb5bc83e8f5ff346d12dbe6642e61`,
-live noob sejak 29 Des 2026, probe DNSTT CAA/TXT/NULL HTTP 200;
-menggantikan xray.bin 26.11.9 dari pemilik DeemXray). Di repo dikemas
+**xray.bin 26.11.9 dari pemilik DeemXray** (SHA-256
+`ac2dd379934834b8fd9c5d1bc72fe74db88d5f374db739affca4b82e8c7c5371`,
+terbukti custom payload + DNSTT connect di HP pemilik di 182).
+Core custom 26.12.22 buatan sendiri (ee0450de...) yang sempat
+dibundel 30 Des 2026 di-rollback hari yang sama: core itu
+merusak custom payload DeemXray (stream payload mentah ditolak
+bad MASK), jadi jangan dibundel lagi tanpa perbaikan + tes HP. Di repo dikemas
 gzip+base64 terpotong 8 bagian di `xray-core/` + `xray.sha256`.
 Installer/update merakitnya, memverifikasi SHA-256, mengetes config
 Xray yang ada (`run -test`), mem-backup binary lama ke
