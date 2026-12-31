@@ -21,27 +21,50 @@ routing menu SlowDNS + konverter `/konverter/` + inbound Xray SlowDNS
 + core Xray terpasang tanpa menunggu timer 6 jam dan tanpa perintah
 manual.
 
-Installer sekalian memasang binary **SlowDNS ROODYZAIN** gabungan
-(HC + 1FTunnel + DNSTT DeemXray dalam satu binary UDP 53) ke
+Installer sekalian memasang binary **SlowDNS ROODYZAIN** front
+(1FTunnel + DNSTT DeemXray dalam satu binary UDP 53) ke
 `/usr/local/bin/slowdns-roodyzain`, dan update otomatis 6 jam ikut
-memperbaruinya dari repo ini. Source-nya di `slowdns-roodyzain/`
-(fork dnstt CC0), binary dikemas gzip+base64 terpotong dengan
-SHA-256. Bila domain diisi, `setup-slowdns.py` membuat kunci
-HC + 1FTunnel (tidak pernah menimpa kunci lama), config
-`slowdns-output.json` (ikut domain baru bila domain diganti, kunci
-dipertahankan), unit `slowdns-roodyzain` + sslh
-127.0.0.1:2222, inbound Xray SlowDNS (1FTunnel WS 10090-10092, TCP
-10086-10088 + mux 10089, DNSTT 5353-5355) dan konverter
+memperbaruinya dari repo ini: rakit di `/tmp`, verifikasi SHA-256,
+pasang atomik (backup lama + rename), restart eksplisit front yang
+benar-benar terpasang (generik maupun custom seperti
+`slowdns-xq-test` di 109, unit custom tidak ditimpa) + verifikasi
+active, rollback binary lama bila gagal bangun. Source-nya di
+`slowdns-roodyzain/` (fork dnstt CC0), binary dikemas
+gzip+base64 terpotong dengan SHA-256.
+
+**HC dan Surya tidak dibundel.** Keduanya binary tertutup yang
+jalan loopback (`127.0.0.1:5301` HC, `127.0.0.1:5302` Surya) dan
+harus dipasang manual; instalasi fresh belum punya HC/Surya.
+Forward di unit front, output akun, dan record NS HC/Surya hanya
+dipasang/ditampilkan/dicetak bila rantai loopback lengkap:
+forward di unit front + unit loopback ada + binary ExecStart
+loopback ada dan executable. Tanpa itu tidak ada output/NS
+HC/Surya palsu.
+
+Bila domain diisi, `setup-slowdns.py` membuat kunci 1FTunnel
+(file `.key`/`.pub` yang sudah ada, termasuk `.pub` yatim, tidak
+pernah ditimpa — pubkey/nameserver tetap saat reinstall/update),
+config `slowdns-output.json` (ikut domain baru bila domain
+diganti, kunci dipertahankan, backup sebelum config/unit/sslh
+diubah), unit `slowdns-roodyzain` + sslh 127.0.0.1:2222 (config
+sslh lama tanpa `--http 127.0.0.1:80` dibetulkan + restart +
+verifikasi, supaya HC VMess/Trojan WS jalan), inbound Xray
+SlowDNS (1FTunnel WS 10090-10092, TCP 10086-10088 + mux 10089,
+DNSTT 5353-5355), buffer UDP cap **416KB** (sysctl 212992) +
+conntrack 262144 + NOTRACK UDP 53 persisten, dan konverter
 `/konverter/`, semuanya idempoten dan diulang tiap update. Yang
-tetap manual: record NS Cloudflare (daftarnya dicetak installer),
-Start Installation di panel, dan sertifikat domain. Detail:
+tetap manual: record NS Cloudflare (hanya NS yang benar-benar
+aktif yang dicetak installer), Start Installation di panel, dan
+sertifikat domain. Detail:
 [slowdns-roodyzain/README.md](slowdns-roodyzain/README.md).
 
 Core Xray yang dipasang installer + update otomatis adalah
-**xray.bin** (Xray 26.11.9 build `4c63e95-dirty`, SHA-256
-`ac2dd379934834b8fd9c5d1bc72fe74db88d5f374db739affca4b82e8c7c5371`),
-core yang cocok dengan aplikasi DeemXray versi update supaya DNSTT
-connect (terbukti di VPS 109 + noob, 21 Des 2026). Di repo dikemas
+**core sendiri 26.12.22** (SHA-256 pin
+`d88491a13c49aa8a9c661c7232bc90de017775684d0f32ef56822a9a5c02c778`,
+custom payload VLESS/VMess terbukti connect dari HP di noob
+31 Des 2026). Installer + timer menolak keras SHA master yang
+bukan pin ini. xray.bin 26.11.9 dari pemilik DeemXray dan core
+gagal ee0450de jangan dibundel lagi. Di repo dikemas
 gzip+base64 terpotong 8 bagian di `xray-core/` + `xray.sha256`.
 Installer/update merakitnya, memverifikasi SHA-256, mengetes config
 Xray yang ada (`run -test`), mem-backup binary lama ke
@@ -52,15 +75,21 @@ watcher pasca-Start-Installation memasangnya lagi otomatis.
 
 SlowDNS satu panel: sesudah login panel, menu **SlowDNS** muncul di
 navigasi bawah panel (status SlowDNS, buat trial 1 hari, output akun
-lengkap WS + 1FTunnel + DNSTT VLESS type CAA
-(DNSTT VMess/Trojan tidak ditampilkan, DeemXray menolak import-nya;
-SlowDNS HC tidak ditampilkan, aplikasi HC menolak handshake binary
-kita),
-catatan anti-bengong + MTU, tombol Salin) tanpa login kedua, dan
-output SlowDNS/DNSTT sekalian tampil di modal **Configuration
-Links**. Routing HAProxy-nya dipasang `apply-haproxy-routing.py`
-(idempoten, dijalankan ulang tiap update otomatis 6 jam); halaman
-lama `/slowdns/` tetap ada sebagai cadangan.
+lengkap WS + SlowDNS HC + SlowDNS Surya + 1FTunnel + DNSTT VLESS
+type CAA, catatan anti-bengong + MTU, tombol Salin) tanpa login
+kedua, dan output SlowDNS/DNSTT sekalian tampil di modal
+**Configuration Links**. HC/Surya hanya tampil bila rantai
+loopback-nya lengkap (forward di front + unit loopback + binary
+executable; binary tertutupnya tidak dibundel, fresh belum ada) (HC Type NULL, Surya Type Automatic +
+verifikasi SuryaVPN nyalakan; VLESS TCP 443, VMess/Trojan WS 80 —
+HC lewat sslh `--http 127.0.0.1:80`). DNSTT
+VMess/Trojan tidak ditampilkan, DeemXray menolak import-nya.
+Nameserver, public key, dan path route dibaca dari unit SlowDNS
+live, jadi susunan custom seperti 109 (`slowdns-xq-test`,
+`slow-sg.*`, `/vless-ws`) tidak tertimpa pola generik. Routing
+HAProxy-nya dipasang `apply-haproxy-routing.py` (idempoten,
+dijalankan ulang tiap update otomatis 6 jam); halaman lama
+`/slowdns/` tetap ada sebagai cadangan.
 
 ---
 
@@ -160,9 +189,21 @@ journalctl -u noobzvpns.service
 ```
 
 ### SSL Certificate
-noobzvpn server has default ssl certificate (self-signed certificate) generated by openssl.
+Repo ini **tidak lagi membundel** `cert.pem`/`key.pem`. `install.sh`
+membuat cert self-signed baru **per VPS** (openssl, RSA 2048, 3650
+hari, SAN dari domain argumen pertama/`RZ_DOMAIN`/hostname, key
+permission `600`) bila pasangan cert/key belum ada, dan
+**reinstall/upgrade tidak menimpa** cert/key yang sudah ada — custom
+maupun hasil generate. Path cert/key mengikuti `cert_pem`/`key_pem`
+di `config.toml` yang sudah ada.
 
-**WARNING** : don't use default key.pem & cert.pem come from this installer, its dangerous for public server (security-issue: leak key.pem). we include the key & cert just for example. just use your own self-signed/signed key.pem & cert.pem (recommended as always).
+**WARNING** : pasangan cert/key bawaan upstream lama yang dulu ikut
+di repo bersifat publik (private key-nya diketahui siapa pun) dan
+berbahaya untuk server publik. File-nya dihapus dari head repo,
+tetapi salinannya tetap ada di histori Git publik, jadi pasangan lama
+itu harus dianggap bocor selamanya: server yang masih memakainya
+wajib mengganti cert/key-nya (hapus pasangan lama lalu jalankan
+ulang `install.sh`, atau pasang cert sendiri seperti di bawah).
 
 ##### SSL Certificate
 ```
@@ -174,19 +215,27 @@ noobzvpn server has default ssl certificate (self-signed certificate) generated 
 # privkey.pem / private-key.pem
 /etc/noobzvpns/key.pem
 ```
-You can generate self-signed certificate and private-key yourself, make sure **openssl** installed in your vps (server).
+Fresh install tidak perlu langkah manual: cert dibuat otomatis per
+VPS, contoh dengan domain untuk SAN:
+
+```bash
+./install.sh panel.example.com
+# atau: RZ_DOMAIN=panel.example.com ./install.sh
+```
+
+You can also generate self-signed certificate and private-key yourself, make sure **openssl** installed in your vps (server).
 ```bash
 # 1. change dir to /etc/noobzvpns/
 cd /etc/noobzvpns
-# 2. remove existing cert.pem & key.pem
-rm cert.pem key.pem
-# 3. generate cert.pem & key.pem using openssl
-openssl req -new -newkey rsa:2048 -sha256 -days 360 -nodes -x509 -keyout key.pem -out cert.pem
-# 4. follow the step from command above ^
-
-# NOTE:
-# 1. rsa:2048   ; you can change value 2048 to 4096 or more for more secure.
-# 2. -days 360  ; its give you 1 year (360days) valid certificate, you can specify your self.
+# 2. backup existing cert.pem & key.pem (jangan langsung dihapus)
+mv cert.pem cert.pem.bak; mv key.pem key.pem.bak
+# 3. generate cert.pem & key.pem using openssl (ganti domainnya)
+openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes \
+  -keyout key.pem -out cert.pem -subj "/CN=panel.example.com" \
+  -addext "subjectAltName=DNS:panel.example.com,DNS:localhost,IP:127.0.0.1"
+chmod 600 key.pem; chmod 644 cert.pem
+# 4. restart service
+systemctl restart noobzvpns.service
 ```
 Or, you can change it using your own signed certificate or free signed certificate from [Let's Encrypt](https://letsencrypt.org/) using [certbot](https://certbot.eff.org/) or [acme.sh](https://github.com/acmesh-official/acme.sh). then you can set the cert (certificate) and key (private-key) path in noobzvpns config.
 

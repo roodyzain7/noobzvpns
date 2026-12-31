@@ -3,7 +3,7 @@
 # Timer menjalankan script ini tiap menit. Begitu config hasil Start
 # Installation terdeteksi (haproxy.cfg panel + config Xray + nginx),
 # update dijalankan sekali otomatis: routing SlowDNS+konverter, inbound
-# SlowDNS, setup SlowDNS dari domain panel, dan core xray.bin dipasang
+# SlowDNS, setup SlowDNS dari domain panel, dan core sendiri 26.12.22 (pin d88491a1) dipasang
 # ulang bila Start Installation menimpanya dengan Xray upstream.
 # Sukses -> penanda .post-install-done dibuat dan timer dimatikan,
 # jadi tidak perlu menunggu timer update 6 jam / menjalankan manual.
